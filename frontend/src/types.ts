@@ -148,6 +148,7 @@ export interface IndexingResult {
   skipped: number;
   updated: number;
   errors: string[];
+  cancelled: boolean;
 }
 
 export interface IndexingStatusOut {

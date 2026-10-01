@@ -178,6 +178,9 @@ export const runIndexing = (payload: IndexingRequest = {}): Promise<IndexingResu
 export const reindexAll = (payload: IndexingRequest = {}): Promise<IndexingResult> =>
   api.post("/indexing/reindex", payload).then((r) => r.data);
 
+export const cancelIndexing = (): Promise<{ message: string }> =>
+  api.post("/indexing/cancel").then((r) => r.data);
+
 export const fetchIndexingStatus = (): Promise<IndexingStatusOut> =>
   api.get("/indexing/status").then((r) => r.data);
 

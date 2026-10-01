@@ -31,7 +31,12 @@ if _AI_PROVIDER == "claude":
 elif _AI_PROVIDER == "ollama":
     from services.ollama_service import parse_resume, MAX_RESUME_CHARS, enhance_profile_summary
 elif _AI_PROVIDER == "groq":
-    from services.groq_service import parse_resume, MAX_RESUME_CHARS, enhance_profile_summary
+    # Formatter needs every bullet point, not the compact indexing parse.
+    from services.groq_service import (
+        parse_resume_detailed as parse_resume,
+        MAX_RESUME_CHARS_DETAILED as MAX_RESUME_CHARS,
+        enhance_profile_summary,
+    )
 else:
     from services.ai_service import parse_resume, MAX_RESUME_CHARS, enhance_profile_summary
 

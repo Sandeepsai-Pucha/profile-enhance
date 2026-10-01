@@ -46,7 +46,9 @@ def save_uploaded_file(upload: UploadFile, user_id: int) -> Dict:
     Raises ValueError for unsupported types or oversized files.
     If a file with the same name already exists, it is overwritten.
     """
-    original_name = upload.filename or "resume"
+    # basename() strips any directory part — a crafted filename like
+    # "../../main.py" must never escape the user's resume folder.
+    original_name = os.path.basename((upload.filename or "").replace("\\", "/")) or "resume"
     ext = os.path.splitext(original_name)[1].lower()
     if ext not in ALLOWED_EXTENSIONS:
         raise ValueError(

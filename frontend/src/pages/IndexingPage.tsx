@@ -7,13 +7,13 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   Database, Play, Trash2, CheckCircle2, AlertCircle,
   UploadCloud, FileText, X, RefreshCw, RefreshCcw,
-  ChevronDown, ChevronUp, AlertOctagon,
+  ChevronDown, ChevronUp, AlertOctagon, StopCircle,
 } from 'lucide-react'
 import toast from 'react-hot-toast'
 import {
   uploadResumes, fetchResumeFiles,
   deleteResumeFile, runIndexing, reindexAll, resetIndexing,
-  fetchFailedParses, retryFailedParses,
+  fetchFailedParses, retryFailedParses, cancelIndexing,
 } from '../services/api'
 import type { ResumeFileOut, IndexingResult, Stream } from '../types'
 import { ALL_STREAMS } from '../types'
@@ -100,10 +100,12 @@ function RunResultBanner({ result }: { result: IndexingResult }) {
   const hasErrors = result.errors.length > 0
 
   return (
-    <div className={`rounded-2xl border ${hasErrors ? 'bg-amber-50 border-amber-200' : 'bg-green-50 border-green-200'}`}>
+    <div className={`rounded-2xl border ${result.cancelled ? 'bg-amber-50 border-amber-200' : hasErrors ? 'bg-amber-50 border-amber-200' : 'bg-green-50 border-green-200'}`}>
       <div className="px-4 py-3 flex items-center justify-between">
-        <p className={`text-sm font-semibold flex items-center gap-1.5 ${hasErrors ? 'text-amber-700' : 'text-green-700'}`}>
-          {hasErrors
+        <p className={`text-sm font-semibold flex items-center gap-1.5 ${hasErrors || result.cancelled ? 'text-amber-700' : 'text-green-700'}`}>
+          {result.cancelled
+            ? <><StopCircle size={14} /> Indexing stopped early</>
+            : hasErrors
             ? <><AlertCircle size={14} /> Completed with warnings</>
             : <><CheckCircle2 size={14} /> Indexing complete</>
           }
@@ -248,8 +250,12 @@ export default function IndexingPage() {
     mutationFn: (streams: Stream[]) => runIndexing({ streams }),
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ['resume-files'] })
-      const msg = `${data.indexed} new indexed, ${data.skipped} skipped`
-      if (data.errors.length > 0) {
+      const msg = data.cancelled
+        ? `Stopped — ${data.indexed} indexed before cancelling`
+        : `${data.indexed} new indexed, ${data.skipped} skipped`
+      if (data.cancelled) {
+        toast(msg, { icon: '🛑' })
+      } else if (data.errors.length > 0) {
         toast.error(`${msg} (${data.errors.length} error${data.errors.length > 1 ? 's' : ''})`)
       } else {
         toast.success(msg)
@@ -262,9 +268,19 @@ export default function IndexingPage() {
     mutationFn: (streams: Stream[]) => reindexAll({ streams }),
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ['resume-files'] })
-      toast.success(`Re-indexed ${data.indexed} file(s)`)
+      if (data.cancelled) {
+        toast(`Stopped — ${data.indexed} re-indexed before cancelling`, { icon: '🛑' })
+      } else {
+        toast.success(`Re-indexed ${data.indexed} file(s)`)
+      }
     },
     onError: (e: any) => toast.error(e?.response?.data?.detail || 'Re-index failed.'),
+  })
+
+  const cancelMutation = useMutation({
+    mutationFn: cancelIndexing,
+    onSuccess: () => toast('Stopping — finishing the current resume…', { icon: '⏳' }),
+    onError: () => toast.error('Failed to send stop request.'),
   })
 
   const resetMutation = useMutation({
@@ -430,7 +446,7 @@ export default function IndexingPage() {
 
             {/* Run incremental */}
             <button
-              onClick={() => indexMutation.mutate(selectedStreams)}
+              onClick={() => { cancelMutation.reset(); indexMutation.mutate(selectedStreams) }}
               disabled={isBusy}
               className="w-full flex items-center justify-center gap-2 py-3 bg-blue-900 text-white
                          rounded-xl font-semibold text-sm hover:bg-blue-950
@@ -445,7 +461,7 @@ export default function IndexingPage() {
 
             {/* Re-index all */}
             <button
-              onClick={() => reindexMutation.mutate(selectedStreams)}
+              onClick={() => { cancelMutation.reset(); reindexMutation.mutate(selectedStreams) }}
               disabled={isBusy}
               className="w-full flex items-center justify-center gap-2 py-2.5 border border-sky-200
                          text-sky-700 rounded-xl text-sm font-medium hover:bg-sky-50
@@ -457,6 +473,20 @@ export default function IndexingPage() {
                 <><RefreshCw size={14} /> Re-index All Files</>
               )}
             </button>
+
+            {/* Stop a running index/reindex */}
+            {(indexMutation.isPending || reindexMutation.isPending) && (
+              <button
+                onClick={() => cancelMutation.mutate()}
+                disabled={cancelMutation.isPending || cancelMutation.isSuccess}
+                className="w-full flex items-center justify-center gap-2 py-2.5 border border-red-200
+                           text-red-600 rounded-xl text-sm font-semibold hover:bg-red-50
+                           disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+              >
+                <StopCircle size={14} />
+                {cancelMutation.isSuccess ? 'Stopping…' : cancelMutation.isPending ? 'Sending stop…' : 'Stop Indexing'}
+              </button>
+            )}
 
             {/* Reset DB profiles */}
             {!showConfirmReset ? (
@@ -513,9 +543,15 @@ export default function IndexingPage() {
               <div className="w-7 h-7 border-[3px] border-cyan-400 border-t-transparent rounded-full animate-spin shrink-0" />
               <div>
                 <p className="font-semibold text-slate-700 text-sm">
-                  {reindexMutation.isPending ? 'Re-indexing all resumes…' : 'Indexing new resumes…'}
+                  {cancelMutation.isSuccess
+                    ? 'Stopping — finishing the current resume…'
+                    : reindexMutation.isPending ? 'Re-indexing all resumes…' : 'Indexing new resumes…'}
                 </p>
-                <p className="text-xs text-slate-400">Parsing and building PageIndex trees</p>
+                <p className="text-xs text-slate-400">
+                  {cancelMutation.isSuccess
+                    ? 'Already-indexed resumes are kept — the rest stay pending.'
+                    : 'Parsing and building PageIndex trees'}
+                </p>
               </div>
             </div>
           )}

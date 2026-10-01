@@ -35,7 +35,7 @@ from schemas import (
 from routers.auth import get_current_user
 from services.indexing_service import (
     index_resume_folder, index_local_resumes, index_drive_folder,
-    reprocess_failed_parses,
+    reprocess_failed_parses, request_cancel, clear_cancel, is_cancel_requested,
 )
 from services.resume_storage_service import (
     save_uploaded_file,
@@ -58,11 +58,13 @@ router = APIRouter(prefix="/indexing", tags=["Indexing"])
 # ─────────────────────────────────────────────────────────────
 def _merge_results(a: dict, b: dict) -> dict:
     return {
-        "total":   a["total"]   + b["total"],
-        "indexed": a["indexed"] + b["indexed"],
-        "skipped": a["skipped"] + b["skipped"],
-        "updated": a.get("updated", 0) + b.get("updated", 0),
-        "errors":  a["errors"]  + b["errors"],
+        "total":     a["total"]   + b["total"],
+        "indexed":   a["indexed"] + b["indexed"],
+        "skipped":   a["skipped"] + b["skipped"],
+        "updated":   a.get("updated", 0) + b.get("updated", 0),
+        "errors":    a["errors"]  + b["errors"],
+        "cancelled": a.get("cancelled", False) or b.get("cancelled", False),
+        "stopped":   a.get("stopped", False) or b.get("stopped", False),
     }
 
 
@@ -203,6 +205,26 @@ def delete_resume(
 
 
 # ─────────────────────────────────────────────────────────────
+# POST /indexing/cancel — stop a currently-running /run or /reindex
+# ─────────────────────────────────────────────────────────────
+@router.post("/cancel")
+def cancel_indexing(
+    current_user = Depends(get_current_user),
+):
+    """
+    Request cancellation of this user's in-progress indexing run.
+
+    Indexing processes one resume at a time inside a single HTTP request —
+    there's no way to abort that request from outside, so this just sets a
+    flag the running loop checks between resumes (never mid-AI-call) and
+    stops at. The in-flight /run or /reindex call will finish the resume
+    it's currently on, then return early with whatever was indexed so far.
+    """
+    request_cancel(current_user.id)
+    return {"message": "Cancellation requested — indexing will stop after the current resume finishes."}
+
+
+# ─────────────────────────────────────────────────────────────
 # POST /indexing/run  (incremental — only new files)
 # ─────────────────────────────────────────────────────────────
 @router.post("/run", response_model=IndexingResult)
@@ -225,10 +247,18 @@ def run_indexing(
     streams = [s for s in payload.streams if s in VALID_STREAMS]
     print(f"[Indexing] Incremental run for user {current_user.id} | streams={streams or 'local only'}")
 
-    combined = {"total": 0, "indexed": 0, "skipped": 0, "updated": 0, "errors": []}
+    clear_cancel(current_user.id)  # clear any stale flag left over from a previous run
+    combined = {"total": 0, "indexed": 0, "skipped": 0, "updated": 0, "errors": [],
+                "cancelled": False, "stopped": False}
 
     # 1. Index from each selected stream's Drive folder
     for stream in streams:
+        if is_cancel_requested(current_user.id):
+            combined["cancelled"] = True
+            break
+        if combined["stopped"]:   # AI quota exhausted — later streams would fail too
+            break
+
         folder_id = STREAM_DRIVE_FOLDERS.get(stream, "")
         if not folder_id:
             combined["errors"].append(f"{stream}: no Drive folder configured.")
@@ -256,21 +286,25 @@ def run_indexing(
             print(f"[Indexing] {stream} Drive error: {e}")
 
     # 2. Index locally uploaded files (no stream tag — stream=None)
-    try:
-        local_result = index_resume_folder(
-            user_id      = current_user.id,
-            db           = db,
-            skip_indexed = True,
-            stream       = None,
-        )
-        combined = _merge_results(combined, local_result)
-    except Exception as e:
-        combined["errors"].append(f"Local indexing failed unexpectedly: {e}")
-        print(f"[Indexing] Local error: {e}")
+    if not combined["cancelled"] and not combined["stopped"]:
+        try:
+            local_result = index_resume_folder(
+                user_id      = current_user.id,
+                db           = db,
+                skip_indexed = True,
+                stream       = None,
+            )
+            combined = _merge_results(combined, local_result)
+        except Exception as e:
+            combined["errors"].append(f"Local indexing failed unexpectedly: {e}")
+            print(f"[Indexing] Local error: {e}")
+
+    clear_cancel(current_user.id)
 
     print(
         f"[Indexing] Done — {combined['indexed']} new, "
         f"{combined['skipped']} skipped, {len(combined['errors'])} errors"
+        + (" (cancelled by user)" if combined["cancelled"] else "")
     )
     return IndexingResult(**combined)
 
@@ -293,10 +327,18 @@ def reindex_all(
     streams = [s for s in payload.streams if s in VALID_STREAMS]
     print(f"[Indexing] Full reindex for user {current_user.id} | streams={streams or 'local only'}")
 
-    combined = {"total": 0, "indexed": 0, "skipped": 0, "updated": 0, "errors": []}
+    clear_cancel(current_user.id)  # clear any stale flag left over from a previous run
+    combined = {"total": 0, "indexed": 0, "skipped": 0, "updated": 0, "errors": [],
+                "cancelled": False, "stopped": False}
 
     # 1. Re-index from each selected stream's Drive folder
     for stream in streams:
+        if is_cancel_requested(current_user.id):
+            combined["cancelled"] = True
+            break
+        if combined["stopped"]:   # AI quota exhausted — later streams would fail too
+            break
+
         folder_id = STREAM_DRIVE_FOLDERS.get(stream, "")
         if not folder_id:
             combined["errors"].append(f"{stream}: no Drive folder configured.")
@@ -324,20 +366,24 @@ def reindex_all(
             print(f"[Indexing] {stream} Drive error: {e}")
 
     # 2. Re-index local uploads
-    try:
-        local_result = index_resume_folder(
-            user_id      = current_user.id,
-            db           = db,
-            skip_indexed = False,
-            stream       = None,
-        )
-        combined = _merge_results(combined, local_result)
-    except Exception as e:
-        combined["errors"].append(f"Local re-indexing failed unexpectedly: {e}")
-        print(f"[Indexing] Local error: {e}")
+    if not combined["cancelled"] and not combined["stopped"]:
+        try:
+            local_result = index_resume_folder(
+                user_id      = current_user.id,
+                db           = db,
+                skip_indexed = False,
+                stream       = None,
+            )
+            combined = _merge_results(combined, local_result)
+        except Exception as e:
+            combined["errors"].append(f"Local re-indexing failed unexpectedly: {e}")
+            print(f"[Indexing] Local error: {e}")
+
+    clear_cancel(current_user.id)
 
     print(
         f"[Indexing] Done — {combined['indexed']} indexed, {len(combined['errors'])} errors"
+        + (" (cancelled by user)" if combined["cancelled"] else "")
     )
     return IndexingResult(**combined)
 
@@ -379,9 +425,11 @@ def reset_indexing(
     Files on disk are NOT deleted — run indexing again to re-index them.
     """
     try:
-        deleted = db.query(CandidateProfile).delete()
+        deleted = db.query(CandidateProfile).filter(
+            CandidateProfile.user_id == current_user.id
+        ).delete()
         db.commit()
-        print(f"[Indexing] Reset — deleted {deleted} profiles (all users)")
+        print(f"[Indexing] Reset — deleted {deleted} profiles for user {current_user.id}")
         return {
             "deleted": deleted,
             "message": f"Cleared {deleted} indexed profile(s). Files on disk are unchanged.",

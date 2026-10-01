@@ -12,6 +12,7 @@ Flow:
   resume file → extract text → parse_resume() AI call (concurrent) → build_page_index() → store in DB
 """
 
+import copy
 import os
 import re
 from datetime import datetime
@@ -22,6 +23,7 @@ from sqlalchemy.orm import Session
 from models import CandidateProfile, FailedParse
 from services.bm25_service import build_bm25_corpus
 from services.resume_chunking import parse_resume_chunked
+from services.resume_text import clean_resume_text, content_hash
 
 # Dynamic AI provider import (mirrors pipeline.py)
 _AI_PROVIDER = os.getenv("AI_PROVIDER", "claude").lower()
@@ -33,6 +35,32 @@ elif _AI_PROVIDER == "groq":
     from services.groq_service import parse_resume, MAX_RESUME_CHARS
 else:
     from services.ai_service import parse_resume, MAX_RESUME_CHARS
+
+
+# ─────────────────────────────────────────────────────────────
+# Cooperative cancellation — "Stop" button for a running indexing job
+# ─────────────────────────────────────────────────────────────
+# Indexing runs synchronously inside one HTTP request/response, one resume
+# at a time (see _parse_sequential below). There's no way to abort a
+# request the server is actively handling, so cancellation is cooperative:
+# the frontend calls POST /indexing/cancel, which just flips this in-memory
+# flag; the currently-running loop checks it between resumes (never mid a
+# single AI call) and stops early, returning whatever was already indexed.
+# In-memory and per-process is fine here — same pattern as the module-level
+# token counters in the AI service files; this app runs as a single worker.
+_cancel_flags: Dict[int, bool] = {}
+
+
+def request_cancel(user_id: int) -> None:
+    _cancel_flags[user_id] = True
+
+
+def clear_cancel(user_id: int) -> None:
+    _cancel_flags.pop(user_id, None)
+
+
+def is_cancel_requested(user_id: int) -> bool:
+    return _cancel_flags.get(user_id, False)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -117,28 +145,74 @@ def _split_local_file(file_path: str) -> List[Dict[str, str]]:
 # ─────────────────────────────────────────────────────────────
 # AI-only parse step (no DB) — safe to run in threads
 # ─────────────────────────────────────────────────────────────
+def _load_parse_cache(db: Session, user_id: int) -> Dict[str, CandidateProfile]:
+    """
+    content_hash → existing profile, for this user only. Lets a re-index (or
+    the same resume present in both Drive and local uploads) reuse the stored
+    parse instead of spending tokens on an identical AI call. Hashes include
+    resume_text.PARSER_VERSION, so bumping that forces fresh parses.
+    """
+    rows = db.query(CandidateProfile).filter(
+        CandidateProfile.user_id == user_id,
+        CandidateProfile.content_hash.isnot(None),
+    ).all()
+    return {r.content_hash: r for r in rows}
+
+
+def _parse_item(
+    source_file_id: str,
+    file_name:      str,
+    resume_text:    str,
+    cache:          Optional[Dict[str, CandidateProfile]] = None,
+) -> Tuple[Tuple[str, str, Any, Any], bool]:
+    """
+    Parse one resume (or reuse a cached parse of identical text) and build
+    the page_index + bm25_corpus. No DB access.
+
+    Returns ((source_file_id, file_name, data_or_None, error_or_None), stop_batch)
+    — stop_batch is True when the failure means every following call will fail
+    too (e.g. Groq daily quota exhausted), so the caller should stop the run.
+    """
+    try:
+        cleaned = clean_resume_text(resume_text)
+        digest  = content_hash(cleaned)
+
+        cached = cache.get(digest) if cache else None
+        if cached is not None:
+            print(f"[Indexing] Cache hit — reusing parse for '{file_name}' (0 tokens)")
+            return (source_file_id, file_name, {
+                "parsed": {
+                    "name":             cached.candidate_name,
+                    "current_role":     cached.current_role,
+                    "experience_years": cached.experience_years,
+                    "skills":           list(cached.skills or []),
+                },
+                "page_index":   copy.deepcopy(cached.page_index),
+                "bm25_corpus":  cached.bm25_corpus,
+                "content_hash": digest,
+            }, None), False
+
+        parsed      = parse_resume_chunked(parse_resume, cleaned, resume_label=file_name,
+                                            chunk_chars=MAX_RESUME_CHARS)
+        page_index  = build_page_index(parsed, cleaned)
+        bm25_corpus = build_bm25_corpus(parsed)
+        return (source_file_id, file_name, {
+            "parsed":       parsed,
+            "page_index":   page_index,
+            "bm25_corpus":  bm25_corpus,
+            "content_hash": digest,
+        }, None), False
+    except Exception as e:
+        return (source_file_id, file_name, None, str(e)), bool(getattr(e, "stop_batch", False))
+
+
 def _parse_only(
     source_file_id: str,
     file_name:      str,
     resume_text:    str,
 ) -> Tuple[str, str, Any, Any]:
-    """
-    Run the AI parse call and build the page_index + bm25_corpus.
-    Returns (source_file_id, file_name, parsed_data_dict, error_or_None).
-    No DB access — safe to call from multiple threads simultaneously.
-    """
-    try:
-        parsed      = parse_resume_chunked(parse_resume, resume_text, resume_label=file_name,
-                                            chunk_chars=MAX_RESUME_CHARS)
-        page_index  = build_page_index(parsed, resume_text)
-        bm25_corpus = build_bm25_corpus(parsed)
-        return source_file_id, file_name, {
-            "parsed":      parsed,
-            "page_index":  page_index,
-            "bm25_corpus": bm25_corpus,
-        }, None
-    except Exception as e:
-        return source_file_id, file_name, None, str(e)
+    """Uncached single parse. Returns (source_file_id, file_name, data, error_or_None)."""
+    return _parse_item(source_file_id, file_name, resume_text)[0]
 
 
 # ─────────────────────────────────────────────────────────────
@@ -240,6 +314,7 @@ def _upsert(
             existing.experience_years = float(parsed.get("experience_years") or 0)
             existing.skills           = parsed.get("skills") or []
             existing.stream           = stream
+            existing.content_hash     = data.get("content_hash")
             existing.indexed_at       = datetime.utcnow()
             db.commit()
             _clear_failed_parse(db, source_file_id, user_id)
@@ -256,6 +331,7 @@ def _upsert(
                 experience_years = float(parsed.get("experience_years") or 0),
                 skills           = parsed.get("skills") or [],
                 stream           = stream,
+                content_hash     = data.get("content_hash"),
                 indexed_at       = datetime.utcnow(),
             ))
             db.commit()
@@ -288,8 +364,10 @@ def index_one_resume(
 # Sequential parse helper — one resume at a time, no partial parses
 # ─────────────────────────────────────────────────────────────
 def _parse_sequential(
-    items: List[Tuple[str, str, str]],   # [(source_file_id, file_name, text), ...]
-) -> List[Any]:
+    items:   List[Tuple[str, str, str]],   # [(source_file_id, file_name, text), ...]
+    user_id: Optional[int] = None,
+    cache:   Optional[Dict[str, CandidateProfile]] = None,
+) -> Tuple[List[Any], bool, Optional[str]]:
     """
     Parse resumes one by one. Each resume is fully parsed before moving to
     the next — guarantees no partial parses.
@@ -303,12 +381,32 @@ def _parse_sequential(
     This function just calls _parse_only() once per resume and lets a
     genuine failure (rate-limit retries exhausted, unparseable response)
     propagate through as `err` for the caller to record.
+
+    Checks the cancel flag (see request_cancel()) between resumes — never
+    mid-call — and stops early if it's set. Also stops early when the AI
+    provider reports a quota that won't recover mid-run (daily limit): the
+    remaining files stay unindexed (not marked failed) so the next
+    incremental run picks them up. `cache` (see _load_parse_cache) skips the
+    AI call for resumes whose exact text was already parsed.
+
+    Returns (results, cancelled, stop_reason_or_None).
     """
     results = []
     for sid, fname, text in items:
+        if user_id is not None and is_cancel_requested(user_id):
+            print(f"[Indexing] Cancelled — stopping before '{fname}' "
+                  f"({len(results)}/{len(items)} already parsed)")
+            return results, True, None
         print(f"[Indexing] Parsing: {fname}")
-        results.append(_parse_only(sid, fname, text))
-    return results
+        result, stop_batch = _parse_item(sid, fname, text, cache)
+        results.append(result)
+        if stop_batch:
+            left = len(items) - len(results)
+            reason = (f"AI provider quota exhausted — stopped early; {left} file(s) left "
+                      f"unindexed. Run indexing again once the quota resets.")
+            print(f"[Indexing] {reason}")
+            return results, False, reason
+    return results, False, None
 # ─────────────────────────────────────────────────────────────
 # Index all resumes from a local file
 # ─────────────────────────────────────────────────────────────
@@ -326,7 +424,8 @@ def index_local_resumes(
     # ── Sequential AI parsing (one resume at a time) ─────────
     items = [(r["id"], r["name"], r["text"]) for r in resumes]
     print(f"[Indexing] Parsing {len(items)} resumes sequentially")
-    parse_results = _parse_sequential(items)
+    parse_results, cancelled, stop_reason = _parse_sequential(
+        items, user_id=user_id, cache=_load_parse_cache(db, user_id))
 
     # ── Sequential DB writes ──────────────────────────────────
     indexed, updated, errors = 0, 0, []
@@ -344,7 +443,15 @@ def index_local_resumes(
             errors.append(msg)
             print(f"[Indexing] ERROR: {msg}")
 
-    return {"total": len(resumes), "indexed": indexed, "skipped": 0, "updated": updated, "errors": errors}
+    if cancelled:
+        errors.append(
+            f"Indexing stopped by user — {len(items) - len(parse_results)} file(s) left unindexed."
+        )
+    if stop_reason:
+        errors.append(stop_reason)
+
+    return {"total": len(resumes), "indexed": indexed, "skipped": 0, "updated": updated,
+            "errors": errors, "cancelled": cancelled, "stopped": bool(stop_reason)}
 
 
 # ─────────────────────────────────────────────────────────────
@@ -397,7 +504,8 @@ def index_drive_folder(
 
     # ── Sequential AI parsing (one resume at a time) ─────────
     print(f"[Indexing/Drive] Parsing {len(to_parse)} resumes sequentially")
-    parse_results = _parse_sequential(to_parse)
+    parse_results, cancelled, stop_reason = _parse_sequential(
+        to_parse, user_id=user_id, cache=_load_parse_cache(db, user_id))
 
     # ── Sequential DB writes ──────────────────────────────────
     indexed, updated = 0, 0
@@ -414,7 +522,15 @@ def index_drive_folder(
         else:
             errors.append(msg)
 
-    return {"total": len(files), "indexed": indexed, "skipped": skipped, "updated": updated, "errors": errors}
+    if cancelled:
+        errors.append(
+            f"Indexing stopped by user — {len(to_parse) - len(parse_results)} file(s) left unindexed."
+        )
+    if stop_reason:
+        errors.append(stop_reason)
+
+    return {"total": len(files), "indexed": indexed, "skipped": skipped, "updated": updated,
+            "errors": errors, "cancelled": cancelled, "stopped": bool(stop_reason)}
 
 
 # ─────────────────────────────────────────────────────────────
@@ -465,7 +581,8 @@ def index_resume_folder(
 
     # ── Sequential AI parsing (one resume at a time) ─────────
     print(f"[Indexing] Parsing {len(to_parse)} resumes sequentially")
-    parse_results = _parse_sequential(to_parse)
+    parse_results, cancelled, stop_reason = _parse_sequential(
+        to_parse, user_id=user_id, cache=_load_parse_cache(db, user_id))
 
     # ── Sequential DB writes ──────────────────────────────────
     indexed, updated = 0, 0
@@ -483,7 +600,15 @@ def index_resume_folder(
             errors.append(msg)
             print(f"[Indexing] ERROR: {msg}")
 
-    return {"total": len(folder_files), "indexed": indexed, "skipped": skipped, "updated": updated, "errors": errors}
+    if cancelled:
+        errors.append(
+            f"Indexing stopped by user — {len(to_parse) - len(parse_results)} file(s) left unindexed."
+        )
+    if stop_reason:
+        errors.append(stop_reason)
+
+    return {"total": len(folder_files), "indexed": indexed, "skipped": skipped, "updated": updated,
+            "errors": errors, "cancelled": cancelled, "stopped": bool(stop_reason)}
 
 
 # ─────────────────────────────────────────────────────────────
@@ -544,7 +669,10 @@ def reprocess_failed_parses(
         return {"total": len(failed_rows), "recovered": 0, "still_failed": len(failed_rows), "errors": errors}
 
     print(f"[Indexing] Reprocessing {len(to_parse)} previously-failed resume(s) for user {user_id}")
-    parse_results = _parse_sequential(to_parse)
+    parse_results, _cancelled, stop_reason = _parse_sequential(
+        to_parse, user_id=user_id, cache=_load_parse_cache(db, user_id))
+    if stop_reason:
+        errors.append(stop_reason)
 
     recovered = 0
     for sid, fname, data, err in parse_results:

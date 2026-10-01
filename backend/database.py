@@ -29,15 +29,15 @@ try:
             echo=False,
         )
     else:
-        DATABASE_URL = os.getenv(
-            "DATABASE_URL",
-            "postgresql://postgres:sandeep1234@localhost:5432/skillify_db"
-        )
+        DATABASE_URL = os.getenv("DATABASE_URL", "")
+        if not DATABASE_URL:
+            raise RuntimeError("DATABASE_URL is not set (or set USE_SQLITE=true for local dev).")
         engine = create_engine(
             DATABASE_URL,
             pool_size=10,
             max_overflow=20,
             pool_pre_ping=True,
+            pool_recycle=1800,   # drop connections before DB/proxy idle timeouts kill them
             echo=False,
         )
 
@@ -46,7 +46,11 @@ try:
         connection.execute(text("SELECT 1"))
         print("[DB] Connected successfully")
 
+except RuntimeError:
+    raise
 except Exception as e:
+    # Engine still exists (pool_pre_ping reconnects later) — the DB may just
+    # not be up yet when the API starts.
     print("[DB] Connection FAILED")
     print("Error:", str(e))
 

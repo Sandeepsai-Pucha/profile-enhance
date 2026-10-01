@@ -167,11 +167,12 @@ class IndexingRequest(BaseModel):
 
 
 class IndexingResult(BaseModel):
-    total:   int
-    indexed: int
-    skipped: int = 0
-    updated: int = 0
-    errors:  List[str]
+    total:     int
+    indexed:   int
+    skipped:   int = 0
+    updated:   int = 0
+    errors:    List[str]
+    cancelled: bool = False
 
 
 class CandidateProfileOut(BaseModel):

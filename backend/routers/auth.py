@@ -35,6 +35,10 @@ GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
 GOOGLE_REDIRECT_URI  = os.getenv("GOOGLE_REDIRECT_URI", "http://localhost:8000/auth/google/callback")
 FRONTEND_URL         = os.getenv("FRONTEND_URL", "http://localhost:5173")
 SECRET_KEY           = os.getenv("SECRET_KEY", "changeme")
+if os.getenv("APP_ENV", "development").lower() == "production" and (
+        SECRET_KEY in ("", "changeme") or len(SECRET_KEY) < 32):
+    # A guessable JWT secret lets anyone forge a login as any user.
+    raise RuntimeError("SECRET_KEY must be set to a random string of 32+ characters in production.")
 ALGORITHM            = os.getenv("ALGORITHM", "HS256")
 TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "60"))
 

@@ -21,6 +21,8 @@ with dedup, keep the first non-empty scalar field found).
 
 from typing import Any, Callable, Dict, List
 
+from services.resume_text import clean_resume_text
+
 # Overlap between consecutive chunks so a job entry or bullet point that
 # straddles a chunk boundary still appears complete in at least one chunk.
 _CHUNK_OVERLAP_CHARS = 600
@@ -34,10 +36,15 @@ def _split_into_chunks(text: str, chunk_chars: int, overlap: int) -> List[str]:
     start = 0
     while start < len(text):
         end = start + chunk_chars
+        if end < len(text):
+            # Prefer cutting at a line break so a bullet/job line isn't split mid-word.
+            newline = text.rfind("\n", start + chunk_chars // 2, end)
+            if newline != -1:
+                end = newline
         chunks.append(text[start:end])
         if end >= len(text):
             break
-        start = end - overlap
+        start = max(end - overlap, start + 1)
     return chunks
 
 
@@ -109,7 +116,13 @@ def parse_resume_chunked(
     Parse a resume using `parse_fn` (a provider's parse_resume), chunking the
     input if it exceeds `chunk_chars` (pass the provider's own MAX_RESUME_CHARS
     so each chunk is guaranteed to fit that provider's limit).
+
+    The text is cleaned first (whitespace, bullet glyphs, repeated page
+    headers/footers — see resume_text.py), which cuts input tokens and also
+    means far fewer resumes need chunking at all. Idempotent, so callers
+    that already cleaned the text lose nothing.
     """
+    resume_text = clean_resume_text(resume_text)
     chunks = _split_into_chunks(resume_text, chunk_chars, _CHUNK_OVERLAP_CHARS)
 
     if len(chunks) == 1:

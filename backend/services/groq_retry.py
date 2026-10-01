@@ -26,9 +26,9 @@ SDK; only the caught exception types are Groq's.
 """
 
 import random
+import re
 import threading
 import time
-from collections import deque
 from typing import Callable, Optional, TypeVar
 
 import groq
@@ -57,6 +57,18 @@ class GroqRetryExhausted(Exception):
         )
 
 
+class GroqQuotaExhausted(GroqRetryExhausted):
+    """
+    Raised on a 429 that won't clear within a sensible wait — Groq's daily
+    token/request quota (TPD/RPD), or any Retry-After longer than
+    `max_wait_secs`. Retrying in-request would just block for minutes or
+    hours, so this fails fast. `stop_batch = True` tells batch callers
+    (indexing_service._parse_sequential) to stop the whole run rather than
+    burn through every remaining resume hitting the same wall.
+    """
+    stop_batch = True
+
+
 # ─────────────────────────────────────────────────────────────
 # Retry wrapper
 # ─────────────────────────────────────────────────────────────
@@ -69,6 +81,12 @@ def _retry_after_seconds(e: groq.RateLimitError) -> Optional[float]:
     except Exception:
         pass
     return None
+
+
+def _is_daily_quota(e: groq.RateLimitError) -> bool:
+    """Groq's 429 message names the exhausted limit, e.g. 'tokens per day (TPD)'."""
+    msg = str(e).lower()
+    return "per day" in msg or "(tpd)" in msg or "(rpd)" in msg
 
 
 def _backoff_seconds(attempt: int, base_delay: float, max_delay: float) -> float:
@@ -87,6 +105,7 @@ def call_groq_with_retry(
     max_retries: int = 5,
     base_delay:  float = 1.0,
     max_delay:   float = 60.0,
+    max_wait_secs: float = 120.0,
 ) -> T:
     """
     Call `fn()` — a zero-arg callable that performs ONE Groq SDK request —
@@ -102,8 +121,10 @@ def call_groq_with_retry(
         since retrying e.g. an AuthenticationError or BadRequestError would
         just fail identically every time.
 
-    Raises GroqRetryExhausted after `max_retries` failed attempts. The
-    caller is responsible for handling that — do not catch-and-ignore it.
+    Raises GroqRetryExhausted after `max_retries` failed attempts, or
+    GroqQuotaExhausted immediately on a daily-quota 429 / a Retry-After
+    longer than `max_wait_secs`. The caller is responsible for handling
+    that — do not catch-and-ignore it.
     """
     last_error: Optional[BaseException] = None
 
@@ -113,6 +134,10 @@ def call_groq_with_retry(
         except groq.RateLimitError as e:
             last_error = e
             wait = _retry_after_seconds(e)
+            if _is_daily_quota(e) or (wait is not None and wait > max_wait_secs):
+                print(f"[GroqRetry] {label or 'call'}: quota exhausted "
+                      f"(retry-after={wait}) — not retrying: {e}")
+                raise GroqQuotaExhausted(label, attempt, e)
             source = "Retry-After header"
             if wait is None:
                 wait   = _backoff_seconds(attempt, base_delay, max_delay)
@@ -121,7 +146,7 @@ def call_groq_with_retry(
                 f"[GroqRetry] {label or 'call'}: 429 rate limit "
                 f"(attempt {attempt}/{max_retries}) — waiting {wait:.1f}s ({source})"
             )
-        except (groq.APIConnectionError, groq.InternalServerError) as e:
+        except (groq.APIConnectionError, groq.APITimeoutError, groq.InternalServerError) as e:
             last_error = e
             wait = _backoff_seconds(attempt, base_delay, max_delay)
             print(
@@ -141,56 +166,130 @@ def call_groq_with_retry(
 # ─────────────────────────────────────────────────────────────
 class GroqRateLimiter:
     """
-    Sliding-window token-bucket throttle. Thread-safe — safe to share one
-    instance across a ThreadPoolExecutor.
+    Sliding-window throttle for tokens/minute AND requests/minute.
+    Thread-safe — safe to share one instance across a ThreadPoolExecutor.
 
     Usage per call:
-        limiter.wait_for_budget(estimated_tokens, label="...")   # before
+        token = limiter.wait_for_budget(estimated_tokens, label="...")   # before
         completion = call_groq_with_retry(lambda: client.chat...(...))
-        limiter.record_usage(completion.usage.total_tokens)      # after
+        limiter.record_usage(token, completion.usage.total_tokens)       # after
+        limiter.sync_from_headers(response_headers)                       # optional
+
+    The local window only sees calls made by THIS process. sync_from_headers()
+    feeds in Groq's own x-ratelimit-* response headers, which reflect usage
+    across every process/worker sharing the API key — so the throttle stays
+    accurate with multiple uvicorn workers or concurrent users.
     """
 
-    def __init__(self, tpm_limit: int, window_secs: float = 60.0):
+    def __init__(self, tpm_limit: int, rpm_limit: int = 0, window_secs: float = 60.0):
         self.tpm_limit   = tpm_limit
+        self.rpm_limit   = rpm_limit          # 0 = no request-count limit
         self.window_secs = window_secs
-        self._events: deque = deque()  # [(timestamp, token_count), ...]
+        # [[reservation_token, timestamp, token_count], ...] — a plain list,
+        # not a deque, because record_usage() needs to find and update ITS
+        # OWN entry (by token), not just "whatever's newest". Pruning still
+        # only ever removes from the front (oldest first).
+        self._events: list = []
         self._lock = threading.Lock()
+        # Server-reported state (from response headers): tokens left in the
+        # current window and when that window resets.
+        self._server_remaining: Optional[int] = None
+        self._server_reset_at:  float = 0.0
 
     def _prune(self, now: float) -> None:
         cutoff = now - self.window_secs
-        while self._events and self._events[0][0] < cutoff:
-            self._events.popleft()
+        while self._events and self._events[0][1] < cutoff:
+            self._events.pop(0)
 
     def _current_usage(self, now: float) -> int:
         self._prune(now)
-        return sum(tokens for _, tokens in self._events)
+        return sum(tokens for _, _, tokens in self._events)
 
-    def wait_for_budget(self, estimated_tokens: int, label: str = "") -> None:
+    def wait_for_budget(self, estimated_tokens: int, label: str = "") -> object:
         """
         Block until issuing a call of `estimated_tokens` would NOT push the
-        rolling `window_secs`-second usage over `tpm_limit`. Reserves the
-        estimated amount immediately on return — call record_usage()
-        afterwards to correct it to the real token count.
+        rolling window over the TPM/RPM limits. Reserves the estimate
+        immediately on return and hands back a reservation token — pass that
+        to record_usage() afterwards to correct it to the real token count.
+
+        A single request larger than the whole TPM budget can never "fit";
+        it's clamped so it goes out once the window is empty (previously
+        this case raised IndexError on the empty window and the resume
+        failed without ever reaching Groq).
+        """
+        while True:
+            token, sleep_for, status = self._try_reserve(estimated_tokens)
+            if token is not None:
+                return token
+            print(f"[GroqLimiter] {label or 'call'}: {status} — sleeping {sleep_for:.1f}s")
+            # Sleep OUTSIDE the lock so other threads can still record_usage()
+            # (which frees budget) while this one waits.
+            time.sleep(sleep_for)
+
+    def try_reserve(self, estimated_tokens: int) -> Optional[object]:
+        """Non-blocking wait_for_budget(): a reservation token if budget is free now, else None."""
+        return self._try_reserve(estimated_tokens)[0]
+
+    def _try_reserve(self, estimated_tokens: int):
+        """Returns (token, 0, "") on success, else (None, seconds_to_wait, status_text)."""
+        estimated_tokens = min(estimated_tokens, self.tpm_limit)
+        with self._lock:
+            now  = time.time()
+            used = self._current_usage(now)
+
+            server_wait = 0.0
+            if (self._server_remaining is not None and now < self._server_reset_at
+                    and self._server_remaining < estimated_tokens):
+                server_wait = self._server_reset_at - now
+
+            tokens_ok = used + estimated_tokens <= self.tpm_limit
+            rpm_ok    = not self.rpm_limit or len(self._events) < self.rpm_limit
+
+            if tokens_ok and rpm_ok and server_wait <= 0:
+                token = object()
+                self._events.append([token, now, estimated_tokens])
+                if self._server_remaining is not None:
+                    self._server_remaining -= estimated_tokens
+                return token, 0.0, ""
+
+            local_wait = 0.0
+            if self._events and not (tokens_ok and rpm_ok):
+                local_wait = (self._events[0][1] + self.window_secs) - now + 0.05
+            status = (f"window={used}+{estimated_tokens}/{self.tpm_limit} TPM, "
+                      f"{len(self._events)}/{self.rpm_limit or '-'} RPM, "
+                      f"server_remaining={self._server_remaining}")
+            return None, max(0.1, local_wait, server_wait), status
+
+    def record_usage(self, token: object, actual_tokens: int) -> None:
+        """
+        Replace THIS call's reservation (identified by the token
+        wait_for_budget() returned) with the real usage Groq reported.
+        If the reservation already aged out of the window it's a no-op.
         """
         with self._lock:
-            while True:
-                now  = time.time()
-                used = self._current_usage(now)
-                if used + estimated_tokens <= self.tpm_limit:
-                    self._events.append((now, estimated_tokens))
+            for entry in self._events:
+                if entry[0] is token:
+                    entry[2] = actual_tokens
                     return
 
-                oldest_ts = self._events[0][0]
-                sleep_for = max(0.1, (oldest_ts + self.window_secs) - now + 0.05)
-                print(
-                    f"[GroqLimiter] {label or 'call'}: {used}+{estimated_tokens} tokens would "
-                    f"exceed {self.tpm_limit} TPM — sleeping {sleep_for:.1f}s"
-                )
-                time.sleep(sleep_for)
+    def sync_from_headers(self, headers) -> None:
+        """Adopt Groq's x-ratelimit-remaining-tokens / -reset-tokens headers."""
+        try:
+            remaining = headers.get("x-ratelimit-remaining-tokens")
+            reset     = headers.get("x-ratelimit-reset-tokens")
+            if remaining is None:
+                return
+            with self._lock:
+                self._server_remaining = int(float(remaining))
+                self._server_reset_at  = time.time() + _parse_duration(reset or "0s")
+        except Exception:
+            pass   # headers are an optimisation — never fail a call over them
 
-    def record_usage(self, actual_tokens: int) -> None:
-        """Replace the most recent reservation's estimate with the real usage Groq reported."""
-        with self._lock:
-            if self._events:
-                ts, _ = self._events[-1]
-                self._events[-1] = (ts, actual_tokens)
+
+def _parse_duration(value: str) -> float:
+    """Parse Groq's reset durations like '7.66s', '2m59.56s', '1h2m3s', '120ms'."""
+    total = 0.0
+    for amount, unit in re.findall(r"([\d.]+)(ms|h|m|s)", value):
+        amount = float(amount)
+        total += {"h": 3600, "m": 60, "s": 1, "ms": 0.001}[unit] * amount
+    return total

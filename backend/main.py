@@ -26,21 +26,28 @@ from routers import interviews
 from routers import resume_format
 from routers.auth import get_current_user
 
-FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173")
+FRONTEND_URL  = os.getenv("FRONTEND_URL", "http://localhost:5173")
+IS_PRODUCTION = os.getenv("APP_ENV", "development").lower() == "production"
 
 # ── FastAPI app ───────────────────────────────────────────────
+# Interactive API docs are disabled in production (they map every endpoint
+# for anyone who finds the URL).
 app = FastAPI(
     title       = "Skillify API",
     description = "AI-Based JD Parsing & Resume Matching Pipeline",
     version     = "2.0.0",
-    docs_url    = "/docs",
-    redoc_url   = "/redoc",
+    docs_url    = None if IS_PRODUCTION else "/docs",
+    redoc_url   = None if IS_PRODUCTION else "/redoc",
+    openapi_url = None if IS_PRODUCTION else "/openapi.json",
 )
 
 # ── CORS ─────────────────────────────────────────────────────
+_cors_origins = [FRONTEND_URL] if IS_PRODUCTION else [
+    FRONTEND_URL, "http://localhost:5173", "http://localhost:3000",
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins     = [FRONTEND_URL, "http://localhost:5173", "http://localhost:3000"],
+    allow_origins     = _cors_origins,
     allow_credentials = True,
     allow_methods     = ["*"],
     allow_headers     = ["*"],
@@ -115,6 +122,7 @@ def _migrate_candidate_profiles():
         ("skills",           "TEXT"),
         ("indexed_at",       "TIMESTAMP"),
         ("stream",           "VARCHAR(32)"),
+        ("content_hash",     "VARCHAR(64)"),
     ]
     with engine.connect() as conn:
         for col_name, col_type in new_columns:

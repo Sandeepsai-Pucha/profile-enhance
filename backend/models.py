@@ -113,6 +113,10 @@ class CandidateProfile(Base):
     # Stream classification: "Digital" | "QA" | "Salesforce" | None
     stream          = Column(String(32), nullable=True, index=True)
 
+    # sha256 of cleaned resume text + parser version — lets re-indexing skip
+    # the AI call for unchanged/duplicate resumes (see indexing_service.py)
+    content_hash    = Column(String(64), nullable=True, index=True)
+
     indexed_at      = Column(DateTime(timezone=True), default=func.now(), onupdate=func.now())
 
     user = relationship("User", back_populates="candidate_profiles")

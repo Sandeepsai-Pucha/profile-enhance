@@ -10,40 +10,96 @@ Same function signatures as ai_service.py — switch via AI_PROVIDER env var:
 
 Config env vars:
     GROQ_API_KEY=gsk_...
-    GROQ_MODEL=llama-3.1-8b-instant   (default)
+    GROQ_MODEL=qwen/qwen3.8-27b       (default; llama-3.1-8b-instant was retired)
+    GROQ_TPM_LIMIT=8000               tokens/minute of your Groq plan (per model)
+    GROQ_RPM_LIMIT=30                 requests/minute of your Groq plan (per model)
+    GROQ_FALLBACK_MODELS=             optional, comma-separated. Groq limits are
+                                      per model, so calls spill over to the next
+                                      model when GROQ_MODEL's minute budget is
+                                      full or its quota is exhausted.
 """
 
 import json
 import re
 import os
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
+import groq
 from groq import Groq
 
-from services.groq_retry import call_groq_with_retry, GroqRateLimiter, GroqRetryExhausted
+from services.groq_retry import (
+    call_groq_with_retry, GroqRateLimiter, GroqRetryExhausted,
+)
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
-GROQ_MODEL   = os.getenv("GROQ_MODEL", "llama-3.1-8b-instant")
+GROQ_MODEL   = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
+GROQ_FALLBACK_MODELS = [m.strip() for m in os.getenv("GROQ_FALLBACK_MODELS", "").split(",") if m.strip()]
 
-_client = Groq(api_key=GROQ_API_KEY)
+# 60s per HTTP call (SDK default is 600s) — a hung request shouldn't stall an
+# indexing run for 10 minutes. The SDK's own retries are disabled because
+# call_groq_with_retry() handles them (with rate-limit awareness).
+_client = Groq(api_key=GROQ_API_KEY, timeout=60.0, max_retries=0)
 
-MAX_RESUME_CHARS = 20000
+# Account-level rate limits (per model). Proactively throttled in
+# _call_groq() below, on top of the reactive retry-on-429 handling.
+GROQ_TPM_LIMIT = int(os.getenv("GROQ_TPM_LIMIT", "8000"))
+GROQ_RPM_LIMIT = int(os.getenv("GROQ_RPM_LIMIT", "30"))
+# Output-tokens-per-minute — a SEPARATE, much tighter cap on Groq's free tier
+# (1,000/min per model at time of writing; the 429 message names it "OTPM").
+# For resume parsing this, not total TPM, is the real throughput ceiling.
+# Set 0 to disable (e.g. on Dev Tier if your plan has no output cap).
+GROQ_OTPM_LIMIT = int(os.getenv("GROQ_OTPM_LIMIT", "1000"))
+_rate_limiters: Dict[str, GroqRateLimiter] = {
+    m: GroqRateLimiter(tpm_limit=GROQ_TPM_LIMIT, rpm_limit=GROQ_RPM_LIMIT)
+    for m in [GROQ_MODEL, *GROQ_FALLBACK_MODELS]
+}
+_output_limiters: Dict[str, Optional[GroqRateLimiter]] = {
+    m: GroqRateLimiter(tpm_limit=GROQ_OTPM_LIMIT) if GROQ_OTPM_LIMIT > 0 else None
+    for m in [GROQ_MODEL, *GROQ_FALLBACK_MODELS]
+}
+# Running average of real completion sizes per call label (parse_resume,
+# match_resume, ...) — used to reserve output budget realistically instead
+# of reserving the full max_tokens, which would serialise every call.
+_avg_completion: Dict[str, float] = {}
 
-# Groq's account-level rate limit (tokens/minute) — override via env if your
-# plan has a different limit. Proactively throttled in _call_groq() below,
-# on top of the reactive retry-on-429 handling.
-GROQ_TPM_LIMIT = int(os.getenv("GROQ_TPM_LIMIT", "6000"))
-_rate_limiter  = GroqRateLimiter(tpm_limit=GROQ_TPM_LIMIT)
+
+def _expected_output(label: str, max_tokens: int) -> int:
+    kind = label.split(" [")[0] or "call"
+    return int(min(max_tokens, _avg_completion.get(kind, max_tokens * 0.4)))
+
+
+def _record_output(label: str, completion_tokens: int) -> None:
+    kind = label.split(" [")[0] or "call"
+    prev = _avg_completion.get(kind)
+    _avg_completion[kind] = completion_tokens if prev is None else prev * 0.7 + completion_tokens * 0.3
+
+# ── Resume parse sizing ──────────────────────────────────────
+# Groq rejects any single request whose prompt + max_tokens exceeds the TPM
+# limit, so the resume chunk size is DERIVED from the limit rather than
+# hard-coded. (The old fixed 20,000 chars + 4,096 max_tokens ≈ 9,000 tokens
+# could never fit a 6,000 TPM plan — every long resume failed.)
+_CHARS_PER_TOKEN       = 3.5     # resumes are symbol/number-dense; 4.0 under-counts
+_PARSE_PROMPT_OVERHEAD = 400     # instruction tokens + safety margin
+RESUME_MAX_TOKENS          = 2048   # compact output (indexing / matching)
+RESUME_MAX_TOKENS_DETAILED = 3000   # full bullet lists (resume formatter)
+
+
+def _chars_budget(max_tokens: int) -> int:
+    input_tokens = GROQ_TPM_LIMIT - max_tokens - _PARSE_PROMPT_OVERHEAD
+    return int(max(4000, min(20000, input_tokens * _CHARS_PER_TOKEN)))
+
+
+MAX_RESUME_CHARS          = _chars_budget(RESUME_MAX_TOKENS)           # ≈19k chars on 8k TPM, ≈12k on 6k
+MAX_RESUME_CHARS_DETAILED = _chars_budget(RESUME_MAX_TOKENS_DETAILED)  # ≈16k chars on 8k TPM, ≈9k on 6k
 
 
 def _estimate_tokens(text: str) -> int:
     """
-    Rough pre-call estimate (~4 chars/token for English text) used only to
-    decide whether to throttle BEFORE sending a request. Corrected with the
-    real usage.total_tokens Groq returns after every call — see
-    _rate_limiter.record_usage() below.
+    Rough pre-call estimate used only to decide whether to throttle BEFORE
+    sending a request. Corrected with the real usage.total_tokens Groq
+    returns after every call — see record_usage() below.
     """
-    return max(1, len(text) // 4)
+    return max(1, int(len(text) / _CHARS_PER_TOKEN))
 
 
 # ─────────────────────────────────────────────────────────────
@@ -56,68 +112,223 @@ def _clean_json(text: str) -> str:
     return text.strip()
 
 
+def _repair_truncated_json(text: str) -> Optional[str]:
+    """
+    Salvage JSON that was cut off mid-way (output hit max_tokens): drop the
+    trailing incomplete value and close any open brackets. Returns None if
+    nothing usable can be recovered.
+    """
+    starts = [i for i in (text.find("{"), text.find("[")) if i != -1]
+    if not starts:
+        return None
+    text = text[min(starts):]
+
+    stack: List[str] = []
+    in_str = escaped = False
+    last_safe = None   # (cut_index, closers_needed_at_that_point)
+    for i, ch in enumerate(text):
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]":
+            if stack:
+                stack.pop()
+            if not stack:
+                return text[: i + 1]
+            last_safe = (i + 1, list(stack))
+        elif ch == ",":
+            last_safe = (i, list(stack))
+
+    if last_safe is None:
+        return None
+    cut, closers = last_safe
+    return text[:cut] + "".join(reversed(closers))
+
+
 def _parse_json(raw: str, fallback: Any) -> Any:
+    if not raw:
+        return fallback
     try:
         return json.loads(_clean_json(raw))
     except (json.JSONDecodeError, ValueError):
-        match = re.search(r"(\{.*\}|\[.*\])", raw, re.DOTALL)
-        if match:
-            try:
-                return json.loads(match.group(1))
-            except Exception:
-                pass
-        return fallback
+        pass
+    # Bracket-aware extraction first: handles prose around the JSON AND
+    # truncation. (A greedy regex on truncated output would grab an inner
+    # array like the skills list and return that instead of the object.)
+    repaired = _repair_truncated_json(raw)
+    if repaired:
+        try:
+            return json.loads(repaired)
+        except Exception:
+            pass
+    match = re.search(r"(\{.*\}|\[.*\])", raw, re.DOTALL)
+    if match:
+        try:
+            return json.loads(match.group(1))
+        except Exception:
+            pass
+    return fallback
+
+
+def _failed_generation(e: "groq.BadRequestError") -> Optional[str]:
+    """JSON-mode validation failures carry the model's raw output in the error body."""
+    body = getattr(e, "body", None)
+    if isinstance(body, dict):
+        err = body.get("error", body)
+        if isinstance(err, dict) and err.get("code") == "json_validate_failed":
+            return err.get("failed_generation") or ""
+    return None
 
 
 _total_prompt_tokens     = 0
 _total_completion_tokens = 0
 _total_calls             = 0
 
-def _call_groq(prompt: str, max_tokens: int = 1024, label: str = "") -> str:
+# "Minified" matters: left alone the model pretty-prints, and indentation +
+# line breaks were ~20% of every response's (rate-limited) output tokens.
+_JSON_SYSTEM = ("You are a precise data-extraction engine. Reply with a single valid, "
+                "minified JSON object only (no indentation, no line breaks).")
+
+# Reasoning models bill their hidden "thinking" as completion tokens and
+# count it against TPM — for extraction/scoring that's pure waste, so turn
+# it off (Qwen3) or down to the minimum (gpt-oss). Override with
+# GROQ_REASONING_EFFORT if a model family needs something else.
+GROQ_REASONING_EFFORT = os.getenv("GROQ_REASONING_EFFORT", "").strip().lower()
+
+
+def _reasoning_kwargs(model: str) -> Dict[str, Any]:
+    name = model.lower()
+    if name.startswith("qwen/qwen3") or name.startswith("qwen3"):
+        return {"reasoning_effort": GROQ_REASONING_EFFORT or "none"}
+    if name.startswith("openai/gpt-oss"):
+        return {"reasoning_effort": GROQ_REASONING_EFFORT or "low", "include_reasoning": False}
+    return {}
+
+
+def _call_groq(prompt: str, max_tokens: int = 1024, label: str = "", json_mode: bool = False) -> str:
     """
     Send a prompt to Groq, log token usage, and return the text response.
 
-    Two layers of rate-limit protection:
-      1. Proactive: wait_for_budget() sleeps beforehand if this call's
-         estimated size would exceed GROQ_TPM_LIMIT tokens/minute.
-      2. Reactive: call_groq_with_retry() retries on an actual 429 (honoring
-         Retry-After) or transient 5xx/connection error, with exponential
-         backoff + jitter, up to 5 attempts. Raises GroqRetryExhausted if
-         every attempt fails — this is NOT caught here, it propagates to the
-         caller (see parse_resume below, and indexing_service.py's handling
-         of it as a real failure rather than a silent empty result).
+    Rate-limit protection:
+      1. Proactive: wait_for_budget() sleeps beforehand if this call would
+         exceed the model's TPM/RPM limits (also synced from Groq's own
+         x-ratelimit-* headers after every call).
+      2. Reactive: call_groq_with_retry() retries on a 429 (honoring
+         Retry-After) or transient 5xx/connection/timeout error. Raises
+         GroqRetryExhausted (or GroqQuotaExhausted for daily quota) — NOT
+         caught here unless a fallback model is configured; it propagates
+         to the caller (see parse_resume / indexing_service.py).
+
+    json_mode=True uses Groq's JSON mode (response_format=json_object): no
+    markdown fences or chatter, so fewer wasted output tokens and no parse
+    failures from prose. If Groq rejects the output as invalid JSON (usually
+    truncation at max_tokens) the raw generation from the error is returned
+    so _parse_json() can repair it — no second paid call.
     """
     global _total_prompt_tokens, _total_completion_tokens, _total_calls
 
-    estimated_tokens = _estimate_tokens(prompt) + max_tokens
-    _rate_limiter.wait_for_budget(estimated_tokens, label=label)
+    messages = [{"role": "user", "content": prompt}]
+    if json_mode:
+        messages.insert(0, {"role": "system", "content": _JSON_SYSTEM})
+    estimated_tokens = _estimate_tokens(prompt) + max_tokens + (30 if json_mode else 0)
 
-    def _do_call():
-        return _client.chat.completions.create(
-            model=GROQ_MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.1,
-            max_tokens=max_tokens,
-        )
+    models = [GROQ_MODEL, *GROQ_FALLBACK_MODELS]
 
-    completion = call_groq_with_retry(_do_call, label=label)
+    # Spill-over: start with the first model that has minute budget free
+    # right now; only block (on the primary) when none does.
+    expected_out = _expected_output(label, max_tokens)
 
-    usage = completion.usage
+    def _try_both(m):
+        tok = _rate_limiters[m].try_reserve(estimated_tokens)
+        if tok is None:
+            return None, None
+        out_lim = _output_limiters[m]
+        out_tok = out_lim.try_reserve(expected_out) if out_lim else None
+        if out_lim and out_tok is None:
+            _rate_limiters[m].record_usage(tok, 0)   # release — this model is output-capped right now
+            return None, None
+        return tok, out_tok
+
+    start, reservation, out_reservation = 0, None, None
+    if len(models) > 1:
+        for i, m in enumerate(models):
+            reservation, out_reservation = _try_both(m)
+            if reservation is not None:
+                start = i
+                break
+
+    for idx in range(start, len(models)):
+        model   = models[idx]
+        limiter = _rate_limiters[model]
+        out_lim = _output_limiters[model]
+        if reservation is None:
+            if out_lim:
+                out_reservation = out_lim.wait_for_budget(expected_out, label=f"{label} (output)")
+            reservation = limiter.wait_for_budget(estimated_tokens, label=label)
+
+        def _do_call(model=model):
+            kwargs = dict(model=model, messages=messages, temperature=0.1, max_tokens=max_tokens)
+            kwargs.update(_reasoning_kwargs(model))
+            if json_mode:
+                kwargs["response_format"] = {"type": "json_object"}
+            return _client.chat.completions.with_raw_response.create(**kwargs)
+
+        try:
+            raw = call_groq_with_retry(_do_call, label=label)
+        except groq.BadRequestError as e:
+            generation = _failed_generation(e) if json_mode else None
+            if generation is None:
+                raise
+            print(f"[Groq] {label or 'call'}: JSON-mode validation failed — repairing raw output")
+            return generation
+        except (GroqRetryExhausted, groq.NotFoundError) as e:
+            # NotFoundError = model retired/renamed by Groq (this is what
+            # happened to llama-3.1-8b-instant) — no point retrying it.
+            if isinstance(e, groq.NotFoundError):
+                print(f"[Groq] {label or 'call'}: model '{model}' not found — update GROQ_MODEL in .env")
+            limiter.record_usage(reservation, 0)
+            if out_lim and out_reservation is not None:
+                out_lim.record_usage(out_reservation, 0)
+            reservation = out_reservation = None
+            if idx + 1 < len(models):
+                print(f"[Groq] {label or 'call'}: {model} unavailable — falling back to {models[idx + 1]}")
+                continue
+            raise
+
+        limiter.sync_from_headers(raw.headers)
+        completion = raw.parse()
+        break
+
+    choice = completion.choices[0]
+    usage  = completion.usage
     if usage:
-        _rate_limiter.record_usage(usage.total_tokens)
+        limiter.record_usage(reservation, usage.total_tokens)
+        if out_lim and out_reservation is not None:
+            out_lim.record_usage(out_reservation, usage.completion_tokens)
+        _record_output(label, usage.completion_tokens)
         _total_prompt_tokens     += usage.prompt_tokens
         _total_completion_tokens += usage.completion_tokens
         _total_calls             += 1
         print(
-            f"[Groq] {label or 'call'} | "
+            f"[Groq] {label or 'call'} | model={model} | "
             f"prompt={usage.prompt_tokens} | "
             f"completion={usage.completion_tokens} | "
             f"total={usage.total_tokens} | "
             f"session_total={_total_prompt_tokens + _total_completion_tokens} tokens "
             f"({_total_calls} calls)"
+            + (" | TRUNCATED (hit max_tokens)" if choice.finish_reason == "length" else "")
         )
 
-    return completion.choices[0].message.content
+    return choice.message.content or ""
 
 
 # ═══════════════════════════════════════════════════════════════ #
@@ -155,7 +366,7 @@ Job Description:
 {jd_text}
 """
     try:
-        raw  = _call_groq(prompt, label="parse_jd")
+        raw  = _call_groq(prompt, label="parse_jd", json_mode=True)
         data = _parse_json(raw, {})
         for key in ("required_skills", "nice_to_have_skills", "responsibilities", "benefits"):
             if not isinstance(data.get(key), list):
@@ -177,63 +388,80 @@ Job Description:
 # ═══════════════════════════════════════════════════════════════
 # 2. PARSE RESUME
 # ═══════════════════════════════════════════════════════════════
-def parse_resume(resume_text: str, resume_label: str = "") -> Dict[str, Any]:
-    truncated = resume_text[:MAX_RESUME_CHARS]
-    call_label = f"parse_resume [{resume_label}]" if resume_label else "parse_resume"
-
-    prompt = f"""You are an expert resume parser. Extract structured information from this resume
-and return ONLY a valid JSON object with EXACTLY this structure (no markdown):
-
-{{
-  "name":             "Full Name",
-  "email":            "email@example.com",
-  "phone":            "+1-555-000-0000",
-  "current_role":     "Current or most recent job title",
-  "experience_years": 5.0,
-  "skills":           ["Python", "AWS", "React"],
-  "education":        "B.Tech CSE – XYZ University (2019)",
-  "certifications":   ["AWS Certified Solutions Architect"],
-  "work_history": [
-    {{
-      "title":            "Software Engineer",
-      "company":          "ABC Corp",
-      "duration":         "Jan 2021 – Present",
-      "technologies":     "React.js, Node.js, AWS Lambda, MySQL",
-      "description":      "One sentence project/role description",
-      "responsibilities": ["Built REST APIs", "Led team of 3"]
-    }}
-  ],
-  "summary": "One-paragraph professional summary",
-  "summary_points": ["Bullet point 1 from profile summary", "Bullet point 2"]
-}}
-
-Rules:
-- experience_years: total professional experience as a decimal number
-- skills: flat list of ALL technical and soft skills mentioned anywhere in the resume
-- summary_points: extract each bullet point from the Profile Summary section as a separate array item. If the summary is a paragraph, split it into meaningful sentences as bullet points.
-- If a field is not present, use null for strings, [] for arrays, 0 for numbers
-- Return ONLY the JSON — no explanation
+# Compact schema description instead of a full example JSON object — the
+# model doesn't need sample values to copy, and every example token was
+# being paid for on every resume. Output size is capped per field (bullets
+# per role, words per bullet) because output tokens are what blow the TPM
+# budget; the free-text "summary" paragraph is no longer requested (it
+# duplicated summary_points) and is derived locally instead.
+_RESUME_PROMPT = """Extract this resume as JSON with these keys:
+name, email, phone, current_role (most recent title),
+experience_years (number: total professional years),
+skills (array: every technical skill, tool, platform and soft skill mentioned anywhere; short canonical names, no duplicates),
+education (string, one line: "Degree, Institution (Year)"; multiple degrees separated by "; "),
+certifications (array of strings),
+work_history (array, most recent first; each item: title, company, duration, technologies (comma-separated string), description (one sentence), responsibilities (array)),
+summary_points (array: points from the profile/summary section).
+{limits}
+Use null / [] / 0 for anything missing. Never invent data.
 
 Resume:
-{truncated}
-"""
+{text}"""
+
+_COMPACT_LIMITS = (
+    "Keep it concise: description <= 15 words; responsibilities <= 4 per role "
+    "(most important first), each <= 12 words; summary_points <= 4, each <= 20 words."
+)
+_DETAILED_LIMITS = (
+    "Keep every responsibility bullet of every role (lightly shortened if long). "
+    "If the summary is a paragraph, split it into sentences for summary_points."
+)
+
+
+def _parse_resume(resume_text: str, resume_label: str, detailed: bool) -> Dict[str, Any]:
+    limit      = MAX_RESUME_CHARS_DETAILED if detailed else MAX_RESUME_CHARS
+    truncated  = resume_text[:limit]
+    call_label = f"parse_resume [{resume_label}]" if resume_label else "parse_resume"
+    prompt     = _RESUME_PROMPT.format(
+        limits=_DETAILED_LIMITS if detailed else _COMPACT_LIMITS, text=truncated,
+    )
+
     # No try/except-and-fall-back-to-empty-profile here on purpose: a resume
     # that fails to parse (rate limit exhausted, unparseable response, etc.)
     # must surface as a real failure so the caller (indexing_service.py)
     # logs it and records it in the failed_parses table — NOT get silently
     # written to the DB as a blank "Unknown" profile with no skills.
-    raw  = _call_groq(prompt, max_tokens=4096, label=call_label)
+    raw  = _call_groq(
+        prompt,
+        max_tokens=RESUME_MAX_TOKENS_DETAILED if detailed else RESUME_MAX_TOKENS,
+        label=call_label,
+        json_mode=True,
+    )
     data = _parse_json(raw, None)
 
     if not isinstance(data, dict) or not data.get("name"):
         raise ValueError(f"{call_label}: Groq returned no usable resume data (empty/unparseable JSON response).")
 
-    data.setdefault("skills", [])
-    data.setdefault("certifications", [])
-    data.setdefault("work_history", [])
-    data.setdefault("experience_years", 0)
-    data.setdefault("summary_points", [])
+    for key in ("skills", "certifications", "work_history", "summary_points"):
+        if not isinstance(data.get(key), list):
+            data[key] = []
+    try:
+        data["experience_years"] = float(data.get("experience_years") or 0)
+    except (TypeError, ValueError):
+        data["experience_years"] = 0.0
+    if not data.get("summary"):
+        data["summary"] = " ".join(str(p) for p in data["summary_points"]) or None
     return data
+
+
+def parse_resume(resume_text: str, resume_label: str = "") -> Dict[str, Any]:
+    """Compact parse — used by indexing and the matching pipeline."""
+    return _parse_resume(resume_text, resume_label, detailed=False)
+
+
+def parse_resume_detailed(resume_text: str, resume_label: str = "") -> Dict[str, Any]:
+    """Full-detail parse (every bullet) — used by the resume formatter."""
+    return _parse_resume(resume_text, resume_label, detailed=True)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -380,7 +608,7 @@ Evaluate the candidate and return ONLY this JSON (no markdown, no explanation):
 Return ONLY valid JSON — no markdown fences, no extra text.
 """
     try:
-        raw  = _call_groq(prompt, max_tokens=512, label="match_resume")
+        raw  = _call_groq(prompt, max_tokens=512, label="match_resume", json_mode=True)
         data = _parse_json(raw, {})
         data.setdefault("match_score", 0)
         data.setdefault("matched_skills", [])
@@ -542,7 +770,7 @@ category values: Technical | Gap | Behavioural | Situational
 Return ONLY the JSON object.
 """
     try:
-        raw  = _call_groq(prompt, max_tokens=1800, label="candidate_enrichment")
+        raw  = _call_groq(prompt, max_tokens=1800, label="candidate_enrichment", json_mode=True)
         data = _parse_json(raw, {})
         suggestions = data.get("improvement_suggestions", [])
         questions   = data.get("interview_questions", [])
