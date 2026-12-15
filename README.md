@@ -35,14 +35,10 @@ skillify/
     │   │   ├── LoginPage.tsx
     │   │   ├── AuthCallbackPage.tsx
     │   │   ├── DashboardPage.tsx
-    │   │   ├── CandidatesPage.tsx
     │   │   ├── JobsPage.tsx
-    │   │   ├── MatchingPage.tsx
     │   │   └── ResultsPage.tsx
     │   └── components/
     │       ├── Layout.tsx          ← Sidebar + topbar shell
-    │       ├── MatchResultCard.tsx ← Match result with questions
-    │       ├── AddCandidateModal.tsx
     │       └── SkillBadge.tsx
     ├── package.json
     ├── vite.config.ts
