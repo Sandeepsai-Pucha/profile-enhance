@@ -9,7 +9,7 @@ import {
   CheckCircle, XCircle, Sparkles, MessageSquare, Lightbulb,
   Briefcase, GraduationCap, Clock, CalendarPlus, Download,
 } from 'lucide-react'
-import type { CandidateMatchResult, InterviewQuestion } from '../types'
+import type { CandidateMatchResult, InterviewQuestion, ScoreBreakdown } from '../types'
 import ScheduleInterviewModal from './ScheduleInterviewModal'
 import { generateUpdatedResume } from '../services/api'
 
@@ -63,6 +63,78 @@ function QuestionItem({ q }: { q: InterviewQuestion }) {
 }
 
 // ── Main card ─────────────────────────────────────────────────
+// Hover text on a matched-skill chip: the resume evidence behind the match
+function evidenceTooltip(result: CandidateMatchResult, skill: string): string | undefined {
+  const ev = result.skill_evidence?.[skill]
+  return ev && ev.length > 0 ? ev.join('\n') : undefined
+}
+
+// ─────────────────────────────────────────────────────────────
+// Score breakdown + per-skill evidence (transparency for reviewers)
+// ─────────────────────────────────────────────────────────────
+function ScoreBreakdownPanel({ b, total, matched, required, evidence, matchedSkills }: {
+  b: ScoreBreakdown; total: number; matched: number; required: number
+  evidence: Record<string, string[]>; matchedSkills: string[]
+}) {
+  const rows = [
+    { label: `Required skills (${matched} of ${required} matched)`, pts: b.skills,       max: b.skills_max },
+    { label: 'Experience fit',                                       pts: b.experience,   max: b.experience_max },
+    { label: 'Nice-to-have skills',                                  pts: b.nice_to_have, max: b.nice_to_have_max },
+    { label: 'Education',                                            pts: b.education,    max: b.education_max },
+  ]
+  return (
+    <div className="px-5 py-4 space-y-4">
+      <div>
+        <p className="text-xs font-semibold text-slate-400 uppercase tracking-wide mb-2">How this score was calculated</p>
+        <div className="space-y-1.5">
+          {rows.map((r) => (
+            <div key={r.label} className="flex items-center gap-3 text-xs">
+              <span className="w-56 shrink-0 text-slate-600">{r.label}</span>
+              <div className="flex-1 h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                <div className="h-full bg-blue-900/70 rounded-full"
+                  style={{ width: `${r.max > 0 ? Math.min(100, (r.pts / r.max) * 100) : 0}%` }} />
+              </div>
+              <span className="w-20 shrink-0 text-right font-semibold text-slate-700 tabular-nums">
+                {r.pts.toFixed(1)} / {r.max.toFixed(0)}
+              </span>
+            </div>
+          ))}
+          {b.relevance_bonus > 0 && (
+            <div className="flex items-center gap-3 text-xs">
+              <span className="w-56 shrink-0 text-slate-600" title="Small tie-breaker based on overall resume relevance to this JD">
+                Relevance tie-breaker
+              </span>
+              <span className="flex-1" />
+              <span className="w-20 shrink-0 text-right font-semibold text-slate-700 tabular-nums">+{b.relevance_bonus.toFixed(1)}</span>
+            </div>
+          )}
+          <div className="flex items-center gap-3 text-xs border-t border-slate-100 pt-1.5">
+            <span className="w-56 shrink-0 font-semibold text-slate-700">Match score</span>
+            <span className="flex-1" />
+            <span className="w-20 shrink-0 text-right font-bold text-blue-900 tabular-nums">{total.toFixed(1)}%</span>
+          </div>
+        </div>
+      </div>
+
+      {matchedSkills.length > 0 && (
+        <div>
+          <p className="text-xs font-semibold text-slate-400 uppercase tracking-wide mb-2">Why each skill matched</p>
+          <ul className="space-y-1.5">
+            {matchedSkills.map((s) => (
+              <li key={s} className="text-xs">
+                <span className="font-medium text-green-700">✓ {s}</span>
+                {(evidence[s] ?? []).map((e, i) => (
+                  <span key={i} className="block pl-4 text-slate-500 break-words">{e}</span>
+                ))}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  )
+}
+
 export default function CandidateResultCard({
   result,
   rank,
@@ -148,11 +220,36 @@ export default function CandidateResultCard({
               <p className="text-sm text-slate-500 mt-0.5">{resume.current_role}</p>
             )}
 
+            {/* Multi-profile: which resume was recommended, and the others */}
+            {(result.alternate_profiles?.length ?? 0) > 0 && (
+              <div className="mt-1.5 space-y-1">
+                <p className="text-xs text-slate-600 flex flex-wrap items-center gap-1.5">
+                  <span className="font-semibold text-blue-900 bg-sky-50 border border-sky-200 px-2 py-0.5 rounded-full">
+                    Recommended profile: {result.profile_role || result.file_name}
+                  </span>
+                  <span className="text-slate-400 truncate" title={result.file_name}>{result.file_name}</span>
+                </p>
+                <p className="text-[11px] text-slate-500 flex flex-wrap items-center gap-1.5">
+                  <span>Other profiles:</span>
+                  {result.alternate_profiles!.map((a) => (
+                    <span key={a.profile_id} title={a.file_name}
+                      className="bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded-full">
+                      {a.profile_role || a.file_name} · {Math.round(a.match_score)}%
+                    </span>
+                  ))}
+                </p>
+                {result.selection_note && (
+                  <p className="text-[11px] text-amber-700 italic">{result.selection_note}</p>
+                )}
+              </div>
+            )}
+
             {/* Matched skills preview */}
             <div className="flex flex-wrap gap-1 mt-2">
               {result.matched_skills.slice(0, 5).map((s) => (
-                <span key={s} className="text-[11px] bg-green-50 text-green-700 border border-green-200
-                                         px-2 py-0.5 rounded-full font-medium">
+                <span key={s} title={evidenceTooltip(result, s)}
+                  className="text-[11px] bg-green-50 text-green-700 border border-green-200
+                                         px-2 py-0.5 rounded-full font-medium cursor-help">
                   ✓ {s}
                 </span>
               ))}
@@ -266,6 +363,18 @@ export default function CandidateResultCard({
             </div>
           </div>
 
+          {/* How the score was calculated — every point and every match is traceable */}
+          {result.score_breakdown && (
+            <ScoreBreakdownPanel
+              b={result.score_breakdown}
+              total={result.match_score}
+              matched={result.matched_skills.length}
+              required={result.matched_skills.length + result.missing_skills.length}
+              evidence={result.skill_evidence ?? {}}
+              matchedSkills={result.matched_skills}
+            />
+          )}
+
           {/* Skills grid */}
           <div className="px-5 py-4 grid grid-cols-1 md:grid-cols-3 gap-4">
             {/* Matched */}
@@ -275,8 +384,9 @@ export default function CandidateResultCard({
               </p>
               <div className="flex flex-wrap gap-1">
                 {result.matched_skills.map((s) => (
-                  <span key={s} className="text-xs bg-green-50 text-green-700 border border-green-200
-                                           px-2 py-0.5 rounded-full">{s}</span>
+                  <span key={s} title={evidenceTooltip(result, s)}
+                    className="text-xs bg-green-50 text-green-700 border border-green-200
+                                           px-2 py-0.5 rounded-full cursor-help">{s}</span>
                 ))}
               </div>
             </div>

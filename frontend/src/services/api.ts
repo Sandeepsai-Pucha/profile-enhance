@@ -18,6 +18,8 @@ import type {
   JobDescription,
   JDWeights,
   FailedParsesListOut,
+  AutoIndexStatus,
+  IndexingProgress,
 } from "../types";
 
 const BASE_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
@@ -189,6 +191,18 @@ export const resetIndexing = (): Promise<{ deleted: number; message: string }> =
 
 export const fetchFailedParses = (): Promise<FailedParsesListOut> =>
   api.get("/indexing/failed").then((r) => r.data);
+
+export const fetchIndexingProgress = (): Promise<IndexingProgress> =>
+  api.get("/indexing/progress").then((r) => r.data);
+
+export const clearIndexingProgress = (): Promise<{ message: string }> =>
+  api.delete("/indexing/progress").then((r) => r.data);
+
+export const fetchAutoIndexStatus = (): Promise<AutoIndexStatus> =>
+  api.get("/indexing/auto-status").then((r) => r.data);
+
+export const clearFailedParses =(): Promise<{ deleted: number; message: string }> =>
+  api.delete("/indexing/failed").then((r) => r.data);
 
 export const retryFailedParses = (): Promise<IndexingResult> =>
   api.post("/indexing/retry-failed").then((r) => r.data);

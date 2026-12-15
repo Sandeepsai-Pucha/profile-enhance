@@ -60,16 +60,17 @@ export default function InterviewersPage() {
 
   return (
     <div className="space-y-6">
-      <BackButton to="/app/pipeline" label="Back to Pipeline" />
-
-      <div>
-        <h2 className="text-2xl font-bold text-slate-800 flex items-center gap-2">
-          <CalendarDays size={24} className="text-blue-900" />
-          Interviewer Availability
-        </h2>
-        <p className="text-slate-500 text-sm mt-1">
-          Daily availability windows — all times in IST (Asia/Kolkata).
-        </p>
+      <div className="flex items-center gap-3">
+        <BackButton to="/app/pipeline" label="Back to Pipeline" />
+        <div className="min-w-0">
+          <h2 className="text-2xl font-bold text-slate-800 flex items-center gap-2">
+            <CalendarDays size={24} className="text-blue-900" />
+            Interviewer Availability
+          </h2>
+          <p className="text-slate-500 text-sm mt-1">
+            Daily availability windows — all times in IST (Asia/Kolkata).
+          </p>
+        </div>
       </div>
 
       {/* Timeline card */}

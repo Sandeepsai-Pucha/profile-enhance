@@ -9,22 +9,17 @@
 
 ```
 skillify/
-├── backend/                   ← FastAPI + Python
-│   ├── main.py                ← App entry point
-│   ├── database.py            ← PostgreSQL connection (SQLAlchemy)
-│   ├── models.py              ← ORM table definitions
-│   ├── schemas.py             ← Pydantic request/response models
-│   ├── seed_data.py           ← 🌱 Test data (run this first!)
+├── backend/                   ← FastAPI + Python (run: uvicorn main:app --reload --port 8000)
+│   ├── main.py                ← App entry point: CORS, routers, startup
+│   ├── seed_data.py           ← Test data (outdated: imports a removed MatchResult model)
 │   ├── requirements.txt
 │   ├── .env.example           ← Copy to .env and fill in keys
-│   ├── routers/
-│   │   ├── auth.py            ← Google OAuth 2.0 flow + JWT
-│   │   ├── candidates.py      ← Candidate CRUD + Drive sync
-│   │   ├── jobs.py            ← JD upload + AI skill extraction
-│   │   └── matching.py        ← AI Matching Engine endpoints
-│   └── services/
-│       ├── ai_service.py      ← Anthropic Claude API calls
-│       └── google_drive_service.py ← Drive file sync
+│   ├── db/                    ← Engine/session, table registry, startup migrations
+│   ├── shared/                ← API schemas, BM25, resume text helpers
+│   ├── flows/                 ← Matching flow policies (INTERNAL; EXTERNAL planned)
+│   ├── integrations/          ← AI providers (+ provider.py selector), Google Drive, local storage
+│   ├── modules/               ← auth, jobs, talent, indexing, matching, resume_format, interviews, email
+│   └── legacy/                ← Old routers that are not mounted
 │
 └── frontend/                  ← React + TypeScript + Tailwind
     ├── src/

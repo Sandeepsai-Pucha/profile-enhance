@@ -2,7 +2,7 @@
 // ───────────────────────────
 // Resume upload + incremental indexing pipeline management.
 
-import { useState, useRef, useCallback } from 'react'
+import { useState, useRef, useCallback, useEffect } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   Database, Play, Trash2, CheckCircle2, AlertCircle,
@@ -13,9 +13,10 @@ import toast from 'react-hot-toast'
 import {
   uploadResumes, fetchResumeFiles,
   deleteResumeFile, runIndexing, reindexAll, resetIndexing,
-  fetchFailedParses, retryFailedParses, cancelIndexing,
+  fetchFailedParses, retryFailedParses, clearFailedParses, cancelIndexing,
+  fetchAutoIndexStatus, fetchIndexingProgress, clearIndexingProgress,
 } from '../services/api'
-import type { ResumeFileOut, IndexingResult, Stream } from '../types'
+import type { ResumeFileOut, IndexingResult, Stream, IndexingProgress } from '../types'
 import { ALL_STREAMS } from '../types'
 import BackButton from '../components/BackButton'
 
@@ -43,6 +44,12 @@ function validateFiles(files: File[]): { valid: File[]; invalid: string[] } {
 function formatSize(kb: number): string {
   return kb >= 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${kb.toFixed(0)} KB`
 }
+
+// Label of an icon-only action button: hidden until the button is hovered
+// or keyboard-focused, then slides open (one button at a time).
+const EXPAND_LABEL =
+  'max-w-0 overflow-hidden whitespace-nowrap transition-all duration-200 ' +
+  'group-hover:max-w-[12rem] group-hover:ml-2 group-focus-visible:max-w-[12rem] group-focus-visible:ml-2'
 
 // ─────────────────────────────────────────────────────────────
 // File row
@@ -160,21 +167,41 @@ function FailedParsesPanel() {
     onError: (e: any) => toast.error(e?.response?.data?.detail || 'Retry failed.'),
   })
 
+  const clearMutation = useMutation({
+    mutationFn: clearFailedParses,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['failed-parses'] })
+      toast.success('Failed list cleared. Run the pipeline again to re-index these resumes.')
+    },
+    onError: (e: any) => toast.error(e?.response?.data?.detail || 'Could not clear failed list.'),
+  })
+
   const total = data?.total ?? 0
   if (!isLoading && total === 0) return null
 
   return (
     <div className="bg-white border border-red-200 rounded-2xl shadow-sm overflow-hidden">
-      <button
-        onClick={() => setExpanded((v) => !v)}
-        className="w-full px-4 py-3 flex items-center justify-between hover:bg-red-50/50 transition-colors"
-      >
-        <span className="flex items-center gap-2 text-sm font-semibold text-red-700">
-          <AlertOctagon size={15} />
-          {isLoading ? 'Checking failed parses…' : `${total} resume${total === 1 ? '' : 's'} failed to parse`}
-        </span>
-        {expanded ? <ChevronUp size={14} className="text-red-400" /> : <ChevronDown size={14} className="text-red-400" />}
-      </button>
+      <div className="flex items-center hover:bg-red-50/50 transition-colors">
+        <button
+          onClick={() => setExpanded((v) => !v)}
+          className="flex-1 pl-4 pr-2 py-3 flex items-center justify-between"
+        >
+          <span className="flex items-center gap-2 text-sm font-semibold text-red-700">
+            <AlertOctagon size={15} />
+            {isLoading ? 'Checking failed parses…' : `${total} resume${total === 1 ? '' : 's'} failed to parse`}
+          </span>
+          {expanded ? <ChevronUp size={14} className="text-red-400" /> : <ChevronDown size={14} className="text-red-400" />}
+        </button>
+        <button
+          onClick={() => clearMutation.mutate()}
+          disabled={clearMutation.isPending || isLoading}
+          title="Clear failed list"
+          aria-label="Clear failed list"
+          className="mr-3 p-1 rounded text-red-300 hover:text-red-600 hover:bg-red-100 disabled:opacity-40 transition-colors"
+        >
+          <X size={15} />
+        </button>
+      </div>
 
       {expanded && (
         <div className="border-t border-red-100">
@@ -205,6 +232,157 @@ function FailedParsesPanel() {
           </div>
         </div>
       )}
+    </div>
+  )
+}
+
+// ─────────────────────────────────────────────────────────────
+// Live indexing progress — resumes appear one by one as they finish
+// ─────────────────────────────────────────────────────────────
+const STATUS_STYLE: Record<string, { icon: JSX.Element; text: string; label: string }> = {
+  indexed: { icon: <CheckCircle2 size={14} className="text-emerald-500 shrink-0" />, text: 'text-emerald-700', label: 'Indexed' },
+  updated: { icon: <RefreshCw size={14} className="text-sky-500 shrink-0" />,       text: 'text-sky-700',     label: 'Updated' },
+  failed:  { icon: <AlertCircle size={14} className="text-red-500 shrink-0" />,     text: 'text-red-600',     label: 'Failed'  },
+}
+
+function LiveProgressPanel({ progress, stopping, onDismiss }: {
+  progress: IndexingProgress; stopping: boolean; onDismiss: () => void
+}) {
+  const pct = progress.total > 0 ? Math.round((progress.done / progress.total) * 100) : 0
+  const title = progress.running
+    ? stopping ? 'Stopping — finishing the current resume…'
+      : progress.kind === 'auto' ? 'Auto-indexing in progress…'
+      : progress.kind === 'reindex' ? 'Re-indexing resumes…' : 'Indexing resumes…'
+    : 'Last indexing run'
+
+  return (
+    <div className="bg-white border border-sky-200 rounded-2xl shadow-sm overflow-hidden">
+      <div className="px-5 py-4 space-y-2">
+        <div className="flex items-center gap-3">
+          {progress.running
+            ? <div className="w-5 h-5 border-[3px] border-cyan-400 border-t-transparent rounded-full animate-spin shrink-0" />
+            : <CheckCircle2 size={18} className="text-emerald-500 shrink-0" />}
+          <p className="font-semibold text-slate-700 text-sm flex-1">{title}</p>
+          <span className="text-xs font-semibold text-slate-500">
+            {progress.done}{progress.total > 0 ? ` / ${progress.total}` : ''} done
+          </span>
+          {!progress.running && (
+            <button
+              type="button"
+              onClick={onDismiss}
+              title="Clear"
+              aria-label="Clear last indexing run"
+              className="-mr-1 p-1 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors"
+            >
+              <X size={15} />
+            </button>
+          )}
+        </div>
+        {progress.total > 0 && (
+          <div className="h-1.5 bg-slate-100 rounded-full overflow-hidden" role="progressbar"
+            aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+            <div className="h-full bg-cyan-400 transition-all duration-500" style={{ width: `${pct}%` }} />
+          </div>
+        )}
+        {progress.running && (
+          <p className="text-xs text-slate-400 truncate">
+            {progress.current ? <>Parsing <span className="text-slate-600 font-medium">{progress.current}</span>…</>
+              : progress.total === 0 ? 'Checking Drive for new or modified resumes…' : 'Finishing up…'}
+          </p>
+        )}
+      </div>
+
+      {progress.items.length > 0 && (
+        <ul className="border-t border-slate-100 max-h-64 overflow-y-auto" aria-live="polite">
+          {progress.items.map((it) => {
+            const st = STATUS_STYLE[it.status] ?? STATUS_STYLE.indexed
+            return (
+              <li key={`${it.file_name}-${it.at}`}
+                className="flex items-center gap-3 px-5 py-2.5 border-b border-slate-50 last:border-0">
+                {st.icon}
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-medium text-slate-800 truncate">
+                    {it.candidate_name || it.file_name}
+                    {it.role && <span className="text-slate-400 font-normal"> · {it.role}</span>}
+                  </p>
+                  <p className="text-[11px] text-slate-400 truncate" title={it.error || it.file_name}>
+                    {it.status === 'failed' && it.error ? it.error : it.file_name}
+                  </p>
+                </div>
+                {it.stream && (
+                  <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-500 shrink-0">{it.stream}</span>
+                )}
+                <span className={`text-[11px] font-semibold shrink-0 ${st.text}`}>{st.label}</span>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </div>
+  )
+}
+
+// ─────────────────────────────────────────────────────────────
+// Background auto-indexing status
+// ─────────────────────────────────────────────────────────────
+function formatWhen(iso: string | null): string {
+  if (!iso) return '—'
+  const diffMin = Math.round((new Date(iso).getTime() - Date.now()) / 60000)
+  const abs = Math.abs(diffMin)
+  const span = abs < 1 ? 'now' : abs < 60 ? `${abs} min` : `${Math.round(abs / 60)} h`
+  if (span === 'now') return 'now'
+  return diffMin < 0 ? `${span} ago` : `in ${span}`
+}
+
+function AutoIndexPanel() {
+  const { data } = useQuery({
+    queryKey: ['auto-index-status'],
+    queryFn: fetchAutoIndexStatus,
+    refetchInterval: (q) => (q.state.data?.running ? 15_000 : 5 * 60_000),
+  })
+  if (!data) return null
+
+  const last = data.last_result
+  let body: JSX.Element
+  if (!data.enabled) {
+    body = <p className="text-xs text-slate-500">Turned off on the server (AUTO_INDEX_ENABLED=false).</p>
+  } else if (!data.has_drive_access) {
+    body = <p className="text-xs text-amber-700">Sign out and sign in again to give auto-indexing Drive access.</p>
+  } else if (data.streams.length === 0) {
+    body = (
+      <p className="text-xs text-slate-500">
+        Run the Index Pipeline once with a Drive stream selected — that stream will then be kept in sync automatically.
+      </p>
+    )
+  } else {
+    body = (
+      <div className="space-y-1 text-xs text-slate-600">
+        <p>Streams: <strong className="text-slate-800">{data.streams.join(', ')}</strong></p>
+        <p>
+          Last sync: <strong className="text-slate-800">{formatWhen(data.last_run_at)}</strong>
+          {' · '}Next: <strong className="text-slate-800">{data.running ? 'running now…' : formatWhen(data.next_run_at)}</strong>
+        </p>
+        {last && (
+          <p className="text-slate-500">
+            Last run: {last.indexed} new, {last.updated} updated, {last.skipped} unchanged
+            {last.errors.length > 0 && <span className="text-amber-700"> · {last.errors.length} error{last.errors.length > 1 ? 's' : ''}</span>}
+          </p>
+        )}
+      </div>
+    )
+  }
+
+  return (
+    <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-2">
+      <h3 className="font-semibold text-slate-700 text-sm flex items-center gap-2">
+        <RefreshCw size={14} className={`text-sky-500 ${data.running ? 'animate-spin' : ''}`} />
+        Auto-Indexing
+        <span className="ml-auto text-[10px] px-1.5 py-0.5 rounded-full font-semibold bg-sky-50 text-sky-700 border border-sky-200">
+          every {data.interval_hours}h
+        </span>
+      </h3>
+      {body}
+      <p className="text-[11px] text-slate-400">New and modified resumes in the Drive folders are picked up automatically.</p>
     </div>
   )
 }
@@ -250,9 +428,10 @@ export default function IndexingPage() {
     mutationFn: (streams: Stream[]) => runIndexing({ streams }),
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ['resume-files'] })
+      queryClient.invalidateQueries({ queryKey: ['auto-index-status'] })
       const msg = data.cancelled
         ? `Stopped — ${data.indexed} indexed before cancelling`
-        : `${data.indexed} new indexed, ${data.skipped} skipped`
+        : `${data.indexed} new, ${data.updated} updated, ${data.skipped} unchanged`
       if (data.cancelled) {
         toast(msg, { icon: '🛑' })
       } else if (data.errors.length > 0) {
@@ -268,6 +447,7 @@ export default function IndexingPage() {
     mutationFn: (streams: Stream[]) => reindexAll({ streams }),
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ['resume-files'] })
+      queryClient.invalidateQueries({ queryKey: ['auto-index-status'] })
       if (data.cancelled) {
         toast(`Stopped — ${data.indexed} re-indexed before cancelling`, { icon: '🛑' })
       } else {
@@ -327,28 +507,57 @@ export default function IndexingPage() {
   const pendingCount = resumeList?.pending_count ?? 0
   const totalFiles  = resumeList?.total_files ?? 0
   const indexedCount = resumeList?.indexed_count ?? 0
+  // Live progress: poll while a run is going (manual run, or an auto run the
+  // poll discovers); each time a resume finishes, refresh the file list so the
+  // INDEXED counter and file badges update immediately.
+  const runPending = indexMutation.isPending || reindexMutation.isPending
+  const { data: progress } = useQuery({
+    queryKey: ['indexing-progress'],
+    queryFn: fetchIndexingProgress,
+    refetchInterval: (q) => (runPending || q.state.data?.running ? 1500 : 60_000),
+  })
+  const doneCount = progress?.done ?? 0
+  useEffect(() => {
+    if (doneCount > 0) queryClient.invalidateQueries({ queryKey: ['resume-files'] })
+  }, [doneCount, queryClient])
+  const showProgress = runPending || !!progress?.running || (progress?.items.length ?? 0) > 0
+
+  // × on the finished "Last indexing run" card — hide now, clear on the server
+  const dismissProgress = () => {
+    const empty: IndexingProgress = { running: false, kind: null, total: 0, done: 0, current: null, items: [] }
+    queryClient.setQueryData(['indexing-progress'], empty)
+    clearIndexingProgress().catch(() => queryClient.invalidateQueries({ queryKey: ['indexing-progress'] }))
+  }
+
+  // Pipeline controls need at least one Drive stream ticked
+  const requireStream = (): boolean => {
+    if (selectedStreams.length > 0) return true
+    toast.error('Please select at least one Drive stream (Digital, QA or Salesforce) to index.', { id: 'no-stream' })
+    return false
+  }
+
   const isBusy = indexMutation.isPending || reindexMutation.isPending || uploadMutation.isPending
 
   return (
     <div className="space-y-6">
-      <BackButton to="/app/home" label="Back to Home" />
-
-      <div>
-        <h2 className="text-2xl font-bold text-slate-800 flex items-center gap-2">
-          <Database size={24} /> Resume Indexing
-        </h2>
-        <p className="text-slate-500 text-sm mt-1">
-          Upload resumes, then run the indexing pipeline to build BM25-ready profiles for fast candidate matching.
-        </p>
+      <div className="flex items-center gap-3">
+        <BackButton to="/app/home" label="Back to Home" />
+        <div className="min-w-0">
+          <h2 className="text-2xl font-bold text-slate-800 flex items-center gap-2">
+            <Database size={24} /> Resume Indexing
+          </h2>
+          <p className="text-slate-500 text-sm mt-1">
+            Upload resumes, then run the indexing pipeline to build BM25-ready profiles for fast candidate matching.
+          </p>
+        </div>
       </div>
 
+      {/* Row 1 — upload + uploaded files. The file list card is pinned to the
+          Upload card's height on desktop and scrolls inside. */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-
-        {/* ── Left: Upload + Controls ──────────────────────── */}
-        <div className="lg:col-span-1 space-y-4">
-
-          {/* Upload zone */}
-          <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-4">
+        <div className="lg:col-span-1">
+          {/* Upload zone — fills the row so both cards share top and bottom edges */}
+          <div className="h-full bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-4">
             <h3 className="font-semibold text-slate-700 text-sm">Upload Resumes</h3>
 
             <div
@@ -404,161 +613,12 @@ export default function IndexingPage() {
               ))}
             </div>
           </div>
-
-          {/* Pipeline Controls */}
-          <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-3">
-            <h3 className="font-semibold text-slate-700 text-sm">Pipeline Controls</h3>
-
-            {/* Stream selector */}
-            <div>
-              <p className="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">
-                Drive Streams to Index
-              </p>
-              <div className="space-y-1.5">
-                {ALL_STREAMS.map((stream) => (
-                  <label
-                    key={stream}
-                    className="flex items-center gap-2.5 px-3 py-2 rounded-lg border border-slate-200
-                               hover:bg-slate-50 cursor-pointer transition-colors select-none"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={selectedStreams.includes(stream)}
-                      onChange={() => toggleStream(stream)}
-                      className="w-4 h-4 accent-blue-900 cursor-pointer"
-                    />
-                    <span className="text-sm font-medium text-slate-700">{stream}</span>
-                    <span className={`ml-auto text-[10px] px-1.5 py-0.5 rounded-full font-semibold
-                      ${stream === 'Digital'    ? 'bg-blue-50 text-blue-700 border border-blue-200'
-                      : stream === 'QA'         ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                      :                          'bg-violet-50 text-violet-700 border border-violet-200'}`}>
-                      {stream === 'Digital' ? 'Drive' : stream === 'QA' ? 'Drive' : 'Drive'}
-                    </span>
-                  </label>
-                ))}
-              </div>
-              {selectedStreams.length === 0 && (
-                <p className="text-[11px] text-slate-400 mt-1.5">
-                  No streams selected — only local uploads will be indexed.
-                </p>
-              )}
-            </div>
-
-            {/* Run incremental */}
-            <button
-              onClick={() => { cancelMutation.reset(); indexMutation.mutate(selectedStreams) }}
-              disabled={isBusy}
-              className="w-full flex items-center justify-center gap-2 py-3 bg-blue-900 text-white
-                         rounded-xl font-semibold text-sm hover:bg-blue-950
-                         disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-            >
-              {indexMutation.isPending ? (
-                <><div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" /> Indexing…</>
-              ) : (
-                <><Play size={15} /> Run Index Pipeline{pendingCount > 0 ? ` (${pendingCount} pending)` : ''}</>
-              )}
-            </button>
-
-            {/* Re-index all */}
-            <button
-              onClick={() => { cancelMutation.reset(); reindexMutation.mutate(selectedStreams) }}
-              disabled={isBusy}
-              className="w-full flex items-center justify-center gap-2 py-2.5 border border-sky-200
-                         text-sky-700 rounded-xl text-sm font-medium hover:bg-sky-50
-                         disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-            >
-              {reindexMutation.isPending ? (
-                <><div className="w-3.5 h-3.5 border-2 border-sky-500 border-t-transparent rounded-full animate-spin" /> Re-indexing…</>
-              ) : (
-                <><RefreshCw size={14} /> Re-index All Files</>
-              )}
-            </button>
-
-            {/* Stop a running index/reindex */}
-            {(indexMutation.isPending || reindexMutation.isPending) && (
-              <button
-                onClick={() => cancelMutation.mutate()}
-                disabled={cancelMutation.isPending || cancelMutation.isSuccess}
-                className="w-full flex items-center justify-center gap-2 py-2.5 border border-red-200
-                           text-red-600 rounded-xl text-sm font-semibold hover:bg-red-50
-                           disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-              >
-                <StopCircle size={14} />
-                {cancelMutation.isSuccess ? 'Stopping…' : cancelMutation.isPending ? 'Sending stop…' : 'Stop Indexing'}
-              </button>
-            )}
-
-            {/* Reset DB profiles */}
-            {!showConfirmReset ? (
-              <button
-                onClick={() => setShowConfirmReset(true)}
-                disabled={isBusy || indexedCount === 0}
-                className="w-full flex items-center justify-center gap-2 py-2.5 border border-red-200
-                           text-red-600 rounded-xl text-sm font-medium hover:bg-red-50
-                           disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-              >
-                <RefreshCcw size={14} /> Clear Indexed Profiles
-              </button>
-            ) : (
-              <div className="border border-red-200 rounded-xl p-3 space-y-2 bg-red-50">
-                <p className="text-xs text-red-700 font-semibold">
-                  Clear all {indexedCount} indexed profiles? Files on disk are kept.
-                </p>
-                <div className="flex gap-2">
-                  <button
-                    onClick={() => resetMutation.mutate()}
-                    disabled={resetMutation.isPending}
-                    className="flex-1 py-1.5 bg-red-600 text-white rounded-lg text-xs font-semibold
-                               hover:bg-red-700 disabled:opacity-60"
-                  >
-                    {resetMutation.isPending ? 'Clearing…' : 'Yes, clear'}
-                  </button>
-                  <button
-                    onClick={() => setShowConfirmReset(false)}
-                    className="flex-1 py-1.5 border border-slate-300 text-slate-600 rounded-lg text-xs
-                               font-medium hover:bg-slate-100"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
         </div>
-
-        {/* ── Right: File list ──────────────────────────────── */}
-        <div className="lg:col-span-2 space-y-5">
-
-          {/* Failed-parse retry queue */}
-          <FailedParsesPanel />
-
-          {/* Last run banner */}
-          {(indexMutation.data || reindexMutation.data) && (
-            <RunResultBanner result={(indexMutation.data ?? reindexMutation.data)!} />
-          )}
-
-          {/* Running spinner */}
-          {(indexMutation.isPending || reindexMutation.isPending) && (
-            <div className="bg-white border border-sky-200 rounded-2xl px-5 py-4 shadow-sm flex items-center gap-3">
-              <div className="w-7 h-7 border-[3px] border-cyan-400 border-t-transparent rounded-full animate-spin shrink-0" />
-              <div>
-                <p className="font-semibold text-slate-700 text-sm">
-                  {cancelMutation.isSuccess
-                    ? 'Stopping — finishing the current resume…'
-                    : reindexMutation.isPending ? 'Re-indexing all resumes…' : 'Indexing new resumes…'}
-                </p>
-                <p className="text-xs text-slate-400">
-                  {cancelMutation.isSuccess
-                    ? 'Already-indexed resumes are kept — the rest stay pending.'
-                    : 'Parsing and building PageIndex trees'}
-                </p>
-              </div>
-            </div>
-          )}
-
+        <div className="lg:col-span-2 relative min-h-[18rem] lg:min-h-0">
           {/* File list */}
-          <div className="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
-            <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
+          <div className="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden
+                          flex flex-col lg:absolute lg:inset-0">
+            <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between shrink-0">
               <h3 className="font-semibold text-slate-700 text-sm">
                 Uploaded Resumes {totalFiles > 0 && `(${totalFiles})`}
               </h3>
@@ -570,12 +630,12 @@ export default function IndexingPage() {
             </div>
 
             {listLoading ? (
-              <div className="py-16 text-center">
+              <div className="flex-1 flex flex-col items-center justify-center py-16 text-center">
                 <RefreshCw size={24} className="mx-auto text-slate-300 animate-spin mb-2" />
                 <p className="text-sm text-slate-400">Loading files…</p>
               </div>
             ) : totalFiles === 0 ? (
-              <div className="py-20 text-center">
+              <div className="flex-1 flex flex-col items-center justify-center py-12 text-center">
                 <UploadCloud size={44} className="mx-auto text-slate-200 mb-3" />
                 <p className="font-semibold text-slate-500 text-sm">No resumes uploaded yet</p>
                 <p className="text-xs text-slate-400 mt-1">
@@ -583,7 +643,7 @@ export default function IndexingPage() {
                 </p>
               </div>
             ) : (
-              <div>
+              <div className="flex-1 min-h-0 overflow-y-auto">
                 {resumeList!.files.map((f) => (
                   <FileRow
                     key={f.filename}
@@ -596,6 +656,168 @@ export default function IndexingPage() {
             )}
           </div>
         </div>
+      </div>
+
+      {/* Pipeline controls — floating action bar, centred in the content area.
+          Sticky just below the page header, so it stays in view while
+          scrolling (and never slides under the sidebar). */}
+      <div className="sticky top-20 z-20 mx-auto w-fit max-w-full bg-white/95 backdrop-blur
+                      border border-slate-200 rounded-2xl p-3 shadow-2xl ring-1 ring-slate-900/5 space-y-3">
+        {/* Streams | actions — one horizontal row (wraps on narrow screens) */}
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex gap-2" role="group" aria-label="Drive streams to index">
+            {ALL_STREAMS.map((stream) => {
+              const checked = selectedStreams.includes(stream)
+              const tint =
+                stream === 'Digital' ? (checked ? 'border-blue-400 bg-blue-50'       : 'hover:border-blue-300')
+                : stream === 'QA'    ? (checked ? 'border-emerald-400 bg-emerald-50' : 'hover:border-emerald-300')
+                :                      (checked ? 'border-violet-400 bg-violet-50'   : 'hover:border-violet-300')
+              return (
+                <label
+                  key={stream}
+                  title={`${stream} Drive folder`}
+                  className={`h-11 flex items-center gap-2 px-3 rounded-xl border border-slate-200
+                              cursor-pointer transition-colors select-none ${tint}`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => toggleStream(stream)}
+                    className="w-4 h-4 accent-blue-900 cursor-pointer shrink-0"
+                  />
+                  <span className="text-sm font-medium text-slate-700 whitespace-nowrap">{stream}</span>
+                </label>
+              )
+            })}
+          </div>
+
+          <div className="hidden md:block w-px h-8 bg-slate-200" aria-hidden="true" />
+
+          {/* Actions. Run is always shown in full; Re-index and Clear are
+              icon-only and slide open on hover/focus. */}
+          <div className="flex items-stretch gap-2">
+          <button
+            onClick={() => {
+              if (!requireStream()) return
+              cancelMutation.reset(); indexMutation.mutate(selectedStreams)
+            }}
+            disabled={isBusy}
+            className="shrink-0 h-11 flex items-center justify-center gap-2 px-5 bg-blue-900 text-white
+                       rounded-xl font-semibold text-sm hover:bg-blue-950
+                       disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          >
+            {indexMutation.isPending ? (
+              <><div className="w-4 h-4 shrink-0 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                <span className="whitespace-nowrap">Indexing…</span></>
+            ) : (
+              <><Play size={15} className="shrink-0" />
+                <span className="whitespace-nowrap">Run Index Pipeline{pendingCount > 0 ? ` (${pendingCount} pending)` : ''}</span></>
+            )}
+          </button>
+
+          <button
+            onClick={() => {
+              if (!requireStream()) return
+              cancelMutation.reset(); reindexMutation.mutate(selectedStreams)
+            }}
+            disabled={isBusy}
+            title="Re-index All Files"
+            aria-label="Re-index All Files"
+            className="group shrink-0 h-11 flex items-center justify-center px-3 border border-sky-200
+                       text-sky-700 rounded-xl text-sm font-medium hover:bg-sky-50
+                       focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-500
+                       disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+          >
+            {reindexMutation.isPending ? (
+              <><div className="w-3.5 h-3.5 shrink-0 border-2 border-sky-500 border-t-transparent rounded-full animate-spin" />
+                <span className="ml-2 whitespace-nowrap">Re-indexing…</span></>
+            ) : (
+              <><RefreshCw size={15} className="shrink-0" />
+                <span className={EXPAND_LABEL}>Re-index All Files</span></>
+            )}
+          </button>
+
+          <button
+            onClick={() => setShowConfirmReset(true)}
+            disabled={isBusy || indexedCount === 0 || showConfirmReset}
+            title="Clear Indexed Profiles"
+            aria-label="Clear Indexed Profiles"
+            className="group shrink-0 h-11 flex items-center justify-center px-3 border border-red-200
+                       text-red-600 rounded-xl text-sm font-medium hover:bg-red-50
+                       focus:outline-none focus-visible:ring-2 focus-visible:ring-red-400
+                       disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+          >
+            <RefreshCcw size={15} className="shrink-0" />
+            <span className={EXPAND_LABEL}>Clear Indexed Profiles</span>
+          </button>
+          </div>
+        </div>
+
+        {/* Stop a running index/reindex */}
+        {(indexMutation.isPending || reindexMutation.isPending) && (
+          <button
+            onClick={() => cancelMutation.mutate()}
+            disabled={cancelMutation.isPending || cancelMutation.isSuccess}
+            className="w-full flex items-center justify-center gap-2 py-2.5 border border-red-200
+                       text-red-600 rounded-xl text-sm font-semibold hover:bg-red-50
+                       disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          >
+            <StopCircle size={14} />
+            {cancelMutation.isSuccess ? 'Stopping…' : cancelMutation.isPending ? 'Sending stop…' : 'Stop Indexing'}
+          </button>
+        )}
+
+        {/* Clear Indexed Profiles — confirmation */}
+        {showConfirmReset && (
+          <div className="border border-red-200 rounded-xl p-3 space-y-2 bg-red-50">
+            <p className="text-xs text-red-700 font-semibold">
+              Clear all {indexedCount} indexed profiles? Files on disk are kept.
+            </p>
+            <div className="flex gap-2">
+              <button
+                onClick={() => resetMutation.mutate()}
+                disabled={resetMutation.isPending}
+                className="flex-1 py-1.5 bg-red-600 text-white rounded-lg text-xs font-semibold
+                           hover:bg-red-700 disabled:opacity-60"
+              >
+                {resetMutation.isPending ? 'Clearing…' : 'Yes, clear'}
+              </button>
+              <button
+                onClick={() => setShowConfirmReset(false)}
+                className="flex-1 py-1.5 border border-slate-300 text-slate-600 rounded-lg text-xs
+                           font-medium hover:bg-slate-100"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Auto-indexing — directly below the action bar */}
+      <div className="mx-auto w-full max-w-2xl">
+        <AutoIndexPanel />
+      </div>
+
+      {/* Run status — progress, last result, failed parses */}
+      <div className="space-y-5">
+          {/* Failed-parse retry queue */}
+          <FailedParsesPanel />
+
+          {/* Last run banner */}
+          {(indexMutation.data || reindexMutation.data) && (
+            <RunResultBanner result={(indexMutation.data ?? reindexMutation.data)!} />
+          )}
+
+          {/* Live progress — resumes appear here one by one as they're indexed */}
+          {showProgress && (
+            <LiveProgressPanel
+              progress={progress && (progress.running || !runPending) ? progress
+                : { running: true, kind: reindexMutation.isPending ? 'reindex' : 'manual', total: 0, done: 0, current: null, items: [] }}
+              stopping={cancelMutation.isSuccess}
+              onDismiss={dismissProgress}
+            />
+          )}
       </div>
     </div>
   )

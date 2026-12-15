@@ -105,16 +105,17 @@ export default function FormatResumePage() {
 
   return (
     <div className="space-y-6 max-w-3xl">
-      <BackButton to="/app/home" label="Back to Home" />
-
-      <div>
-        <h2 className="text-2xl font-bold text-slate-800 flex items-center gap-2">
-          <FileEdit size={24} /> Format Resume
-        </h2>
-        <p className="text-slate-500 text-sm mt-1">
-          Upload a resume in any format (PDF, DOCX, or TXT), preview it reformatted
-          into the ABSYZ profile template, then download.
-        </p>
+      <div className="flex items-center gap-3">
+        <BackButton to="/app/home" label="Back to Home" />
+        <div className="min-w-0">
+          <h2 className="text-2xl font-bold text-slate-800 flex items-center gap-2">
+            <FileEdit size={24} /> Format Resume
+          </h2>
+          <p className="text-slate-500 text-sm mt-1">
+            Upload a resume in any format (PDF, DOCX, or TXT), preview it reformatted
+            into the ABSYZ profile template, then download.
+          </p>
+        </div>
       </div>
 
       <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-4">

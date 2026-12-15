@@ -2,7 +2,7 @@
 
 import { useState, useCallback, useEffect, useRef } from 'react'
 import { Outlet, NavLink, useNavigate } from 'react-router-dom'
-import { Home, LayoutDashboard, FileText, Cpu, LogOut, ChevronRight, Database, FileEdit } from 'lucide-react'
+import { Home, LayoutDashboard, FileText, Cpu, LogOut, ChevronRight, Database, FileEdit, Menu } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
 import { useIdleTimeout } from '../hooks/useIdleTimeout'
 import IdleWarningModal from './IdleWarningModal'
@@ -11,6 +11,7 @@ import clsx from 'clsx'
 const IDLE_TIMEOUT_MS = 15 * 60 * 1000
 const WARN_AFTER_MS = 13 * 60 * 1000
 const WARNING_SECS = 120
+const SIDEBAR_KEY = 'skillify.sidebarCollapsed'
 
 const NAV_ITEMS = [
   { to: '/app/home',      icon: Home,            label: 'Home'             },
@@ -24,6 +25,17 @@ const NAV_ITEMS = [
 export default function Layout() {
   const { user, logout } = useAuth()
   const navigate = useNavigate()
+
+  // Sidebar expand/collapse — remembered per browser
+  const [collapsed, setCollapsed] = useState<boolean>(() => {
+    try { return localStorage.getItem(SIDEBAR_KEY) === '1' } catch { return false }
+  })
+  const toggleSidebar = () => {
+    setCollapsed((c) => {
+      try { localStorage.setItem(SIDEBAR_KEY, c ? '0' : '1') } catch { /* storage unavailable */ }
+      return !c
+    })
+  }
 
   const [showWarning, setShowWarning] = useState(false)
   const [secondsLeft, setSecondsLeft] = useState(WARNING_SECS)
@@ -67,40 +79,72 @@ export default function Layout() {
       <div className="flex h-screen bg-slate-50 overflow-hidden">
 
         {/* ── Sidebar ──────────────────────────────────────── */}
-        <aside className="w-64 bg-[#0F172A] flex flex-col shadow-xl">
+        <aside className={clsx(
+          'bg-[#0F172A] flex flex-col shadow-xl shrink-0 transition-[width] duration-200',
+          collapsed ? 'w-16' : 'w-52',
+        )}>
 
-          {/* Logo */}
-          <div className="flex items-center gap-3 px-6 py-5 border-b border-slate-700">
-            <div className="w-9 h-9 bg-cyan-400 rounded-lg flex items-center justify-center">
-              <span className="text-[#0F172A] font-black text-lg">S</span>
-            </div>
-            <div>
-              <p className="text-white font-bold text-lg leading-none">Skillify</p>
-              <p className="text-sky-300 text-xs">AI Talent Engine</p>
-            </div>
+          {/* Logo + hamburger */}
+          <div className={clsx(
+            'flex items-center border-b border-slate-700 py-5',
+            collapsed ? 'justify-center px-2' : 'gap-3 px-4',
+          )}>
+            {!collapsed && (
+              <>
+                <div className="w-9 h-9 bg-cyan-400 rounded-lg flex items-center justify-center shrink-0">
+                  <span className="text-[#0F172A] font-black text-lg">S</span>
+                </div>
+                <div className="min-w-0">
+                  <p className="text-white font-bold text-lg leading-none">Skillify</p>
+                  <p className="text-sky-300 text-xs whitespace-nowrap">AI Talent Engine</p>
+                </div>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={toggleSidebar}
+              title={collapsed ? 'Expand menu' : 'Collapse menu'}
+              aria-label={collapsed ? 'Expand menu' : 'Collapse menu'}
+              aria-expanded={!collapsed}
+              className={clsx(
+                'w-9 h-9 flex items-center justify-center rounded-lg text-slate-300',
+                'hover:bg-slate-700 hover:text-white transition-colors shrink-0',
+                !collapsed && 'ml-auto',
+              )}
+            >
+              <Menu size={20} />
+            </button>
           </div>
 
           {/* Nav */}
-          <nav className="flex-1 py-4 px-3 space-y-1">
+          <nav className={clsx('flex-1 py-4 space-y-1', collapsed ? 'px-2' : 'px-3')}>
             {NAV_ITEMS.map(({ to, icon: Icon, label }) => (
               <NavLink key={to} to={to}
+                title={collapsed ? label : undefined}
+                aria-label={collapsed ? label : undefined}
                 className={({ isActive }) =>
                   clsx(
-                    'flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors',
+                    'flex items-center rounded-lg text-sm font-medium transition-colors py-2.5',
+                    collapsed ? 'justify-center px-0' : 'gap-3 px-3',
                     isActive ? 'bg-blue-900 text-white shadow' : 'text-slate-300 hover:bg-slate-700',
                   )
                 }
               >
-                <Icon size={18} />
-                {label}
-                <ChevronRight size={14} className="ml-auto opacity-50" />
+                <Icon size={18} className="shrink-0" />
+                {!collapsed && (
+                  <>
+                    <span className="whitespace-nowrap">{label}</span>
+                    <ChevronRight size={14} className="ml-auto opacity-50" />
+                  </>
+                )}
               </NavLink>
             ))}
           </nav>
 
           {/* User */}
-          <div className="border-t border-slate-700 p-4">
-            <div className="flex items-center gap-3 mb-3">
+          <div className={clsx('border-t border-slate-700', collapsed ? 'p-2' : 'p-4')}>
+            <div className={clsx('flex items-center mb-3', collapsed ? 'justify-center' : 'gap-3')}
+              title={collapsed ? `${user?.name ?? ''} · ${user?.email ?? ''}` : undefined}>
               {user?.avatar_url ? (
                 <img src={user.avatar_url} alt={user.name || 'User'}
                   className="w-9 h-9 rounded-full object-cover border-2 border-cyan-400" />
@@ -109,22 +153,28 @@ export default function Layout() {
                   {user?.name?.[0] ?? 'U'}
                 </div>
               )}
-              <div className="min-w-0">
-                <p className="text-white text-sm font-semibold truncate">{user?.name}</p>
-                <p className="text-sky-300 text-xs truncate">{user?.email}</p>
-              </div>
+              {!collapsed && (
+                <div className="min-w-0">
+                  <p className="text-white text-sm font-semibold truncate">{user?.name}</p>
+                  <p className="text-sky-300 text-xs truncate">{user?.email}</p>
+                </div>
+              )}
             </div>
             <button onClick={handleLogout}
-              className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-slate-400
-                         hover:bg-slate-700 text-sm transition-colors">
-              <LogOut size={16} /> Sign out
+              title={collapsed ? 'Sign out' : undefined}
+              aria-label="Sign out"
+              className={clsx(
+                'w-full flex items-center py-2 rounded-lg text-slate-400 hover:bg-slate-700 text-sm transition-colors',
+                collapsed ? 'justify-center' : 'gap-2 px-3',
+              )}>
+              <LogOut size={16} />{!collapsed && ' Sign out'}
             </button>
           </div>
         </aside>
 
         {/* ── Main content ─────────────────────────────────── */}
         <main className="flex-1 overflow-y-auto">
-          <header className="sticky top-0 z-10 bg-white border-b border-slate-200 px-8 py-4
+          <header className="sticky top-0 z-10 bg-white border-b border-slate-200 px-12 py-4
                              flex items-center justify-between shadow-sm">
             <h1 className="text-slate-700 font-semibold text-base">
               AI-Based Profile Matching & Interview Preparation
@@ -140,7 +190,7 @@ export default function Layout() {
             </div>
           </header>
 
-          <div className="p-8">
+          <div className="py-8 px-12">
             <Outlet />
           </div>
         </main>

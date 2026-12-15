@@ -254,8 +254,8 @@ export default function HomePage() {
       )}
 
       {/* Welcome banner */}
-      <div className="bg-gradient-to-r from-[#0F172A] to-blue-900 rounded-2xl p-7 text-white">
-        <h2 className="text-2xl font-bold mb-1">
+      <div className="bg-gradient-to-r from-[#0F172A] to-blue-900 rounded-2xl px-6 py-5 text-white">
+        <h2 className="text-lg font-semibold mb-1">
           Welcome, {user?.name?.split(' ')[0] ?? 'there'}!
         </h2>
         <p className="text-sky-200 text-sm">

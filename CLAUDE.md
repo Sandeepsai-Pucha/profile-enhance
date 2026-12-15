@@ -8,18 +8,22 @@ AI-powered resume matching platform. Candidates are **never stored in the DB** �
 
 ```
 skillify/
-├── backend/               FastAPI backend
-│   ├── main.py            App entry point, startup migration, /home endpoint
-│   ├── models.py          SQLAlchemy models: User, JobDescription, SkillCategory
-│   ├── schemas.py         Pydantic schemas: JDOut, PipelineRequest/Response, etc.
-│   ├── database.py        DB connection (PostgreSQL prod / SQLite dev)
-│   ├── routers/
-│   │   ├── auth.py        Google OAuth2, JWT, /auth/google, /auth/callback, /auth/me
-│   │   ├── jobs.py        JD CRUD: POST /jobs (text+file), GET /jobs, DELETE /jobs/{id}
-│   │   └── pipeline.py    POST /pipeline/run — full 9-step ephemeral pipeline
-│   └── services/
-│       ├── ai_service.py          All Claude API calls (parse JD, parse resume, match, etc.)
-│       └── google_drive_service.py Fetch + parse resume files from Google Drive
+├── backend/               FastAPI backend (run from here: uvicorn main:app --reload --port 8000)
+│   ├── main.py            App, CORS, router mounting, startup, /home endpoint
+│   ├── db/                session.py (engine, Base, get_db) · models.py (every table) · migrations.py (startup migrations)
+│   ├── shared/            schemas.py (API contracts) · bm25.py · resume_text.py · resume_chunking.py
+│   ├── flows/             ★ Matching flow policies: candidate pool + default weights (INTERNAL today)
+│   ├── integrations/      Thin clients: ai/ (claude, groq, ollama, gemini + provider.py), google_drive.py, local_storage.py
+│   ├── modules/           One folder per business area: models.py, router.py and its logic
+│   │   ├── auth/          Google OAuth2, JWT, /auth/*; User table
+│   │   ├── jobs/          JD CRUD + AI parsing, near-duplicate check, weights; JobDescription
+│   │   ├── talent/        Candidate, CandidateProfile, FailedParse; candidate identity (multi-profile)
+│   │   ├── indexing/      Indexing Pipeline (Drive/local → PageIndex) + background auto-indexer
+│   │   ├── matching/      POST /pipeline/run (service.py), scoring.py, profile_selection.py, match runs
+│   │   ├── resume_format/ Resume formatter + DOCX generator
+│   │   ├── interviews/    Interview scheduling
+│   │   └── email/         Email match reports
+│   └── legacy/            Old routers not mounted by main.py (they import a removed MatchResult model)
 └── frontend/              React 18 + TypeScript + Vite + Tailwind CSS
     ├── src/
     │   ├── App.tsx          Routes: /app/home, /app/dashboard, /app/jobs, /app/pipeline
@@ -154,7 +158,7 @@ npm run dev          # runs: vite --force
 ---
 
 ## Database Migration
-`main.py` runs `_migrate_jd_columns()` on startup — idempotent `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` for all new JD fields. No migration tool required for additive changes.
+`db/migrations.py::run_startup_migrations()` runs on startup: `create_all()` for new tables (e.g. `match_runs`), then idempotent `ALTER TABLE ... ADD COLUMN` steps for columns added to existing tables. No migration tool required for additive changes.
 
 ---
 
@@ -173,10 +177,20 @@ npm run dev          # runs: vite --force
 ## Adding New Features
 
 ### New Backend Endpoint
-1. Add route to appropriate router in `routers/`
-2. Add Pydantic schema in `schemas.py`
-3. If new DB columns needed, add to `models.py` AND add to `_migrate_jd_columns()` in `main.py`
+1. Add the route to the owning module's `modules/<area>/router.py`; keep logic in a service file next to it
+2. Add Pydantic schema in `shared/schemas.py`
+3. If new DB columns needed, add to the module's `models.py` AND add an `ALTER` step in `db/migrations.py`
 4. Add proxy entry in `frontend/vite.config.ts` if needed
+
+### New Module
+1. Create `modules/<area>/` with `__init__.py`, `models.py` (if it has tables), `router.py`
+2. Import its models in `db/models.py` and mount its router in `main.py`
+3. Dependencies point one way: `main → modules → flows / integrations / shared → db`. A module never imports another module's router.
+
+### New Matching Flow (e.g. EXTERNAL for HR)
+1. Write a `FlowPolicy` in `flows/` (`candidate_query()` = which profiles a JD is matched against)
+2. Register it in `flows/registry.py` (`get_policy`, `AVAILABLE_FLOWS`)
+3. Clients pick it with `"flow": "<NAME>"` in `POST /pipeline/run`. Nothing else changes.
 
 ### New Frontend Page
 1. Create `src/pages/NewPage.tsx`
@@ -186,10 +200,16 @@ npm run dev          # runs: vite --force
 5. Use color palette: primary buttons `bg-blue-900 hover:bg-blue-950`, accents `cyan-400`, secondary text `sky-500`
 
 ### New AI Function
-1. Add function to `services/ai_service.py`
+1. Add the function to every provider in `integrations/ai/` (`claude_provider.py`, `groq_provider.py`, `ollama_provider.py`, `gemini_provider.py`) with the same signature
 2. Follow pattern: `_call_claude(prompt)` → `_parse_json(raw, fallback)` → validate/default fields
 3. Always include a `try/except` that returns the fallback value
-4. Import and call from `routers/pipeline.py`
+4. Get it through `integrations/ai/provider.py` (`resume_ai().your_function`), e.g. in `modules/matching/service.py`
+
+### Match Runs
+Every `POST /pipeline/run` is recorded in `match_runs`: JD, flow, options (streams / top_n / min_score), weights used, AI provider, counts, top profile IDs + scores, errors, duration, status (`RUNNING` → `COMPLETED` / `FAILED`). Candidate details are **not** stored — results stay ephemeral. Read them with `GET /pipeline/runs?jd_id=` and `GET /pipeline/runs/{id}`; the run response carries `run_id`.
+
+### Per-flow Default Weights
+`INTERNAL_SCORING_WEIGHTS={"skills": 60, "experience": 20, "nice_to_have": 15, "education": 5}` in `backend/.env` (must sum to 100) sets the weights new JDs start with. Unset = 55 / 25 / 15 / 5.
 
 ---
 
