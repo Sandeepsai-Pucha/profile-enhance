@@ -12,19 +12,21 @@ load_dotenv()  # must run before any module that reads os.getenv() at import tim
 
 from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import text, inspect
 from sqlalchemy.orm import Session
 import os
 
-from database import engine, Base, get_db
-from routers.auth import router as auth_router
-from routers import jobs
-from routers import pipeline
-from routers import email
-from routers import indexing
-from routers import interviews
-from routers import resume_format
-from routers.auth import get_current_user
+import db.models  # noqa: F401 - register every table before the first query
+from db.migrations import run_startup_migrations
+from db.session import get_db
+from modules.auth.router import router as auth_router, get_current_user
+from modules.email import router as email
+from modules.indexing import router as indexing
+from modules.indexing.auto_indexer import start_auto_indexer, stop_auto_indexer
+from modules.interviews import router as interviews
+from modules.jobs import router as jobs
+from modules.jobs.models import JobDescription
+from modules.matching import router as pipeline
+from modules.resume_format import router as resume_format
 
 FRONTEND_URL  = os.getenv("FRONTEND_URL", "http://localhost:5173")
 IS_PRODUCTION = os.getenv("APP_ENV", "development").lower() == "production"
@@ -64,87 +66,15 @@ app.include_router(resume_format.router)  # /resume-format/*
 
 
 
-def _migrate_jd_columns():
-    """
-    Add new columns to job_descriptions if they don't exist yet.
-    Safe to run on every startup (idempotent).
-    Works for both SQLite (dev) and PostgreSQL (prod).
-    """
-    new_columns = [
-        ("nice_to_have_skills", "TEXT"),
-        ("education_required",  "VARCHAR(512)"),
-        ("employment_type",     "VARCHAR(64)"),
-        ("location",            "VARCHAR(256)"),
-        ("responsibilities",    "TEXT"),
-        ("benefits",            "TEXT"),
-        ("salary_range",        "VARCHAR(128)"),
-        ("jd_summary",          "TEXT"),
-        ("weight_skills",       "FLOAT DEFAULT 55.0"),
-        ("weight_experience",   "FLOAT DEFAULT 25.0"),
-        ("weight_nice_to_have", "FLOAT DEFAULT 15.0"),
-        ("weight_education",    "FLOAT DEFAULT 5.0"),
-    ]
-    inspector     = inspect(engine)
-    existing_cols = {c["name"] for c in inspector.get_columns("job_descriptions")}
-
-    with engine.connect() as conn:
-        for col_name, col_type in new_columns:
-            if col_name not in existing_cols:
-                conn.execute(text(
-                    f"ALTER TABLE job_descriptions ADD COLUMN {col_name} {col_type}"
-                ))
-                conn.commit()
-                print(f"  [Migrate] Added column: job_descriptions.{col_name}")
-
-
-def _migrate_candidate_profiles():
-    """
-    Add candidate_profiles table columns if they don't exist.
-    Safe to run on every startup (idempotent).
-    """
-    inspector = inspect(engine)
-    tables = inspector.get_table_names()
-
-    if "candidate_profiles" not in tables:
-        # Table will be created by create_all — nothing to migrate
-        return
-
-    existing_cols = {c["name"] for c in inspector.get_columns("candidate_profiles")}
-    new_columns = [
-        ("source_file_id",   "VARCHAR(256)"),
-        ("file_name",        "VARCHAR(512)"),
-        ("user_id",          "INTEGER"),
-        ("page_index",       "TEXT"),
-        ("bm25_corpus",      "TEXT"),
-        ("candidate_name",   "VARCHAR(256)"),
-        ("current_role",     "VARCHAR(256)"),
-        ("experience_years", "FLOAT"),
-        ("skills",           "TEXT"),
-        ("indexed_at",       "TIMESTAMP"),
-        ("stream",           "VARCHAR(32)"),
-        ("content_hash",     "VARCHAR(64)"),
-    ]
-    with engine.connect() as conn:
-        for col_name, col_type in new_columns:
-            if col_name not in existing_cols:
-                conn.execute(text(
-                    f"ALTER TABLE candidate_profiles ADD COLUMN {col_name} {col_type}"
-                ))
-                conn.commit()
-                print(f"  [Migrate] Added column: candidate_profiles.{col_name}")
-
-
 @app.on_event("startup")
 def on_startup():
-    Base.metadata.create_all(bind=engine)
-    try:
-        _migrate_jd_columns()
-    except Exception as e:
-        print(f"[Migrate] Column migration warning (safe to ignore if tables are fresh): {e}")
-    try:
-        _migrate_candidate_profiles()
-    except Exception as e:
-        print(f"[Migrate] CandidateProfile migration warning: {e}")
+    run_startup_migrations()
+    start_auto_indexer()
+
+
+@app.on_event("shutdown")
+def on_shutdown():
+    stop_auto_indexer()
 
 
 # ── Health check ──────────────────────────────────────────────
@@ -163,7 +93,6 @@ def home(
     Protected home endpoint.
     Returns logged-in user info + 5 most recent JDs.
     """
-    from models import JobDescription
     recent_jds = (
         db.query(JobDescription)
         .filter(JobDescription.uploaded_by == current_user.id)

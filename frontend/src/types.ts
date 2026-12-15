@@ -97,6 +97,32 @@ export interface CandidateMatchResult {
   ai_summary: string;
   improvement_suggestions: string[];
   interview_questions: InterviewQuestion[];
+  // Transparency: evidence per matched skill + how the score was tallied
+  skill_evidence?: Record<string, string[]>;
+  score_breakdown?: ScoreBreakdown | null;
+  // Multi-profile: this is the candidate's recommended profile; the rest are alternates
+  candidate_id?: number | null;
+  profile_id?: number | null;
+  profile_role?: string | null;
+  alternate_profiles?: AlternateProfile[];
+  selection_note?: string | null;
+}
+
+export interface ScoreBreakdown {
+  skills: number;          skills_max: number;
+  experience: number;      experience_max: number;
+  nice_to_have: number;    nice_to_have_max: number;
+  education: number;       education_max: number;
+  relevance_bonus: number;
+}
+
+export interface AlternateProfile {
+  profile_id: number;
+  file_name: string;
+  drive_file_id: string;
+  profile_role: string | null;
+  match_score: number;
+  matched_count: number;
 }
 
 export interface PipelineStats {
@@ -104,6 +130,7 @@ export interface PipelineStats {
   total_parsed: number;
   total_above_threshold: number;
   processing_time_secs: number;
+  total_candidates?: number;
 }
 
 export type Stream = "Salesforce" | "Digital" | "QA";
@@ -149,6 +176,46 @@ export interface IndexingResult {
   updated: number;
   errors: string[];
   cancelled: boolean;
+}
+
+// ── Live indexing progress (GET /indexing/progress) ──────────────
+export interface IndexingProgressItem {
+  file_name: string;
+  candidate_name: string | null;
+  role?: string | null;
+  stream: string | null;
+  status: "indexed" | "updated" | "failed";
+  error?: string;
+  at: string;
+}
+
+export interface IndexingProgress {
+  running: boolean;
+  kind: "manual" | "reindex" | "auto" | "retry" | null;
+  total: number;
+  done: number;
+  current: string | null;
+  items: IndexingProgressItem[];
+}
+
+// ── Background auto-indexing (GET /indexing/auto-status) ─────────
+export interface AutoIndexStatus {
+  enabled: boolean;
+  interval_hours: number;
+  streams: string[];
+  has_drive_access: boolean;
+  running: boolean;
+  last_run_at: string | null;
+  next_run_at: string | null;
+  last_result: {
+    started_at: string;
+    finished_at?: string;
+    streams: string[];
+    indexed: number;
+    updated: number;
+    skipped: number;
+    errors: string[];
+  } | null;
 }
 
 export interface IndexingStatusOut {

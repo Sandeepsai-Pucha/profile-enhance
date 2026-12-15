@@ -418,16 +418,19 @@ export default function ResultsPage() {
 
   return (
     <div className="space-y-5">
-      <BackButton to="/app/pipeline" label="Back to Pipeline" />
-
       {/* Header + stats */}
       <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h2 className="text-2xl font-bold text-slate-800">Pipeline Results</h2>
-          <p className="text-slate-500 text-sm mt-0.5">
-            {pipelineResult.jd.title}
-            {pipelineResult.jd.company ? ` @ ${pipelineResult.jd.company}` : ''}
-          </p>
+        <div className="flex items-center gap-3">
+          <BackButton to="/app/pipeline" label="Back to Pipeline" />
+          <div className="min-w-0">
+            <h2 className="text-2xl font-bold text-slate-800 flex items-center gap-2">
+              Pipeline Results
+            </h2>
+            <p className="text-slate-500 text-sm mt-0.5">
+              {pipelineResult.jd.title}
+              {pipelineResult.jd.company ? ` @ ${pipelineResult.jd.company}` : ''}
+            </p>
+          </div>
         </div>
         <div className="flex gap-3 flex-wrap">
           {[

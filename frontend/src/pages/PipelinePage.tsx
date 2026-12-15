@@ -54,7 +54,12 @@ export default function PipelinePage() {
       streams:  selectedStreams,
     }),
     onSuccess: (data) => {
-      toast.success(`Pipeline complete — ${data.top_candidates.length} top candidate${data.top_candidates.length !== 1 ? 's' : ''} found!`)
+      if (data.top_candidates.length === 0 && data.errors.length > 0) {
+        // e.g. no profile meets the JD's minimum experience
+        toast.error(data.errors[0])
+      } else {
+        toast.success(`Pipeline complete — ${data.top_candidates.length} top candidate${data.top_candidates.length !== 1 ? 's' : ''} found!`)
+      }
       navigate('/app/results', { state: { result: data } })
     },
     onError: (e: any) => {
@@ -64,6 +69,16 @@ export default function PipelinePage() {
   })
 
   const selectedJd = jds.find((j) => j.id === selectedJdId)
+
+  // Run Pipeline needs a JD and at least one stream — say exactly what's missing
+  const validateSettings = (): boolean => {
+    const missing: string[] = []
+    if (!selectedJd) missing.push('a Job Description')
+    if (selectedStreams.length === 0) missing.push('at least one Candidate Stream')
+    if (missing.length === 0) return true
+    toast.error(`Please select ${missing.join(' and ')} before running the pipeline.`, { id: 'pipeline-settings' })
+    return false
+  }
 
   if (!jdsLoading && jds.length === 0) {
     return (
@@ -82,14 +97,16 @@ export default function PipelinePage() {
 
   return (
     <div className="space-y-6">
-      <BackButton to="/app/home" label="Back to Home" />
-      <div>
-        <h2 className="text-2xl font-bold text-slate-800 flex items-center gap-2">
-          <Cpu size={24} /> Resume Matching Pipeline
-        </h2>
-        <p className="text-slate-500 text-sm mt-1">
-          Matches indexed profiles against the selected JD and ranks candidates.
-        </p>
+      <div className="flex items-center gap-3">
+        <BackButton to="/app/home" label="Back to Home" />
+        <div className="min-w-0">
+          <h2 className="text-2xl font-bold text-slate-800 flex items-center gap-2">
+            <Cpu size={24} /> Resume Matching Pipeline
+          </h2>
+          <p className="text-slate-500 text-sm mt-1">
+            Matches indexed profiles against the selected JD and ranks candidates.
+          </p>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -107,9 +124,9 @@ export default function PipelinePage() {
               <div className="relative">
                 <select
                   value={selectedJdId ?? ''}
-                  onChange={(e) => setSelectedJdId(Number(e.target.value))}
+                  onChange={(e) => setSelectedJdId(e.target.value ? Number(e.target.value) : null)}
                   className="w-full border border-slate-300 rounded-lg px-3 py-2.5 text-sm
-                             focus:outline-none focus:ring-2 focus:ring-sky-500 appearance-none bg-white"
+                             focus:outline-none focus:ring-2 focus:ring-sky-500 appearance-none bg-white cursor-pointer"
                 >
                   <option value="">Select a JD…</option>
                   {jds.map((jd) => (
@@ -150,7 +167,7 @@ export default function PipelinePage() {
               </div>
               {selectedStreams.length === 0 && (
                 <p className="text-[11px] text-slate-400 mt-1">
-                  No filter — all indexed profiles will be matched.
+                  Select at least one stream to run the pipeline.
                 </p>
               )}
             </div>
@@ -207,8 +224,8 @@ export default function PipelinePage() {
             </div>
 
             <button
-              onClick={() => mutation.mutate()}
-              disabled={!selectedJdId || mutation.isPending}
+              onClick={() => { if (validateSettings()) mutation.mutate() }}
+              disabled={mutation.isPending}
               className="w-full flex items-center justify-center gap-2 py-3 bg-blue-900 text-white
                          rounded-xl font-semibold text-sm hover:bg-blue-950
                          disabled:opacity-60 disabled:cursor-not-allowed transition-colors"

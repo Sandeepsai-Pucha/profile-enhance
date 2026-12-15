@@ -35,34 +35,36 @@ export default function DashboardPage() {
   return (
     <div className="space-y-8">
 
-      {/* Back */}
-      <BackButton to="/app/home" label="Back to Home" />
-
       {/* Welcome banner */}
-      <div className="bg-gradient-to-r from-[#0F172A] to-blue-900 rounded-2xl p-7 text-white">
-        <h2 className="text-2xl font-bold mb-1">
-          Welcome back, {user?.name?.split(' ')[0]} 👋
-        </h2>
-        <p className="text-sky-200 text-sm">
-          Upload a Job Description, then run the pipeline to fetch resumes from Google Drive
-          and get AI-ranked candidates instantly.
-        </p>
+      <div className="flex items-center gap-3 bg-gradient-to-r from-[#0F172A] to-blue-900 rounded-2xl px-6 py-5 text-white">
+        <BackButton to="/app/home" label="Back to Home" size={20}
+          className="text-sky-200 hover:text-white" />
+        <div className="min-w-0">
+          <h2 className="text-lg font-semibold mb-1 flex items-center gap-2">
+            Welcome back, {user?.name?.split(' ')[0]} 👋
+          </h2>
+          <p className="text-sky-200 text-sm">
+            Upload a Job Description, then run the pipeline to fetch resumes from Google Drive
+            and get AI-ranked candidates instantly.
+          </p>
+        </div>
       </div>
 
       {/* Stats */}
       <div className="grid grid-cols-2 xl:grid-cols-4 gap-5">
         {STATS.map(({ label, value, icon: Icon, color, link }) => (
           <Link to={link} key={label}
-            className="bg-white border border-slate-200 rounded-2xl p-5 hover:shadow-md transition-shadow group">
-            <div className={`w-11 h-11 rounded-xl ${color} flex items-center justify-center mb-4`}>
+            className="bg-white border border-slate-200 rounded-2xl p-4 hover:shadow-md transition-shadow group
+                       flex items-center gap-3 min-w-0">
+            <div className={`w-11 h-11 rounded-xl ${color} flex items-center justify-center shrink-0`}>
               <Icon size={22} />
             </div>
-            <p className="text-3xl font-bold text-slate-800">{value}</p>
-            <p className="text-slate-500 text-sm mt-1">{label}</p>
-            <div className="flex items-center gap-1 mt-3 text-xs text-sky-500 font-medium
-                            opacity-0 group-hover:opacity-100 transition-opacity">
-              View <ArrowRight size={12} />
+            <div className="min-w-0 flex-1">
+              <p className="text-2xl font-bold text-slate-800 leading-tight">{value}</p>
+              <p className="text-slate-500 text-sm whitespace-nowrap truncate" title={label}>{label}</p>
             </div>
+            <ArrowRight size={14}
+              className="shrink-0 text-sky-500 opacity-0 group-hover:opacity-100 transition-opacity" />
           </Link>
         ))}
       </div>
@@ -78,7 +80,7 @@ export default function DashboardPage() {
                 className="flex items-center gap-4 p-4 rounded-xl border border-slate-200
                            hover:border-cyan-400 hover:bg-sky-50 transition-all group">
                 <span className="text-2xl">{emoji}</span>
-                <span className="font-medium text-slate-700 group-hover:text-blue-900">{label}</span>
+                <span className="font-medium text-slate-700 group-hover:text-blue-900 whitespace-nowrap truncate">{label}</span>
                 <ArrowRight size={16} className="ml-auto text-slate-400 group-hover:text-sky-500" />
               </Link>
             ))}

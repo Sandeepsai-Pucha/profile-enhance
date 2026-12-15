@@ -10,8 +10,11 @@ Run once after setting up the DB:
 Safe to re-run: skips rows that already exist (by email / title).
 """
 
-from database import SessionLocal, engine, Base
-from models import CandidateProfile, JobDescription, User, SkillCategory, MatchResult
+from db.session import SessionLocal, engine, Base
+from modules.talent.models import CandidateProfile
+from modules.jobs.models import JobDescription, SkillCategory
+from modules.auth.models import User
+from db.models import MatchResult
 
 # ── Create all tables first ───────────────────────────────────
 Base.metadata.create_all(bind=engine)

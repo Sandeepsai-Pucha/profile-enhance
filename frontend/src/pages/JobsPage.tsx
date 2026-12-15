@@ -5,7 +5,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
 import {
   FileText, Plus, Trash2, Cpu, Upload, X,
-  ChevronDown, ChevronUp, MapPin, Clock, GraduationCap, DollarSign, Star, Sliders,
+  ChevronDown, MapPin, Clock, GraduationCap, DollarSign, Star, Sliders,
 } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { fetchJDs, createJD, deleteJD, uploadJDFile, updateJDWeights } from '../services/api'
@@ -107,27 +107,70 @@ function ScoringWeightsEditor({ jd }: { jd: JobDescription }) {
   )
 }
 
-function JDCard({ jd, onDelete, onMatch }: {
-  jd: JobDescription; onDelete: () => void; onMatch: () => void
+function JDCard({ jd, open, onToggle, onDelete, onMatch }: {
+  jd: JobDescription; open: boolean; onToggle: () => void; onDelete: () => void; onMatch: () => void
 }) {
-  const [expanded, setExpanded] = useState(false)
   const expLabel =
     jd.experience_min === 0 && jd.experience_max >= 99 ? 'Not specified'
       : jd.experience_max >= 99 ? `${jd.experience_min}+ yrs`
         : `${jd.experience_min}–${jd.experience_max} yrs`
+  const panelId = `jd-panel-${jd.id}`
 
   return (
-    <div className="bg-white border border-slate-200 rounded-2xl shadow-sm hover:shadow-md transition-shadow">
-      <div className="p-5">
-        <div className="flex items-start justify-between gap-4">
-          <div className="flex-1 min-w-0">
-            <div className="flex items-center flex-wrap gap-2 mb-1">
-              <h3 className="font-bold text-slate-800 text-lg leading-tight">{jd.title}</h3>
+    <div className={`bg-white border rounded-2xl shadow-sm transition-shadow
+                     ${open ? 'border-sky-200 shadow-md' : 'border-slate-200 hover:shadow-md'}`}>
+      {/* Accordion header — always visible; click to open/close the whole JD */}
+      <div className="flex items-center gap-3 px-5 py-4">
+        <button
+          type="button"
+          onClick={onToggle}
+          aria-expanded={open}
+          aria-controls={panelId}
+          className="flex-1 min-w-0 flex items-center gap-3 text-left group"
+        >
+          <ChevronDown size={18}
+            className={`shrink-0 text-slate-400 group-hover:text-blue-900 transition-transform duration-200
+                        ${open ? 'rotate-180 text-blue-900' : ''}`} />
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2 min-w-0">
+              <h3 className="font-bold text-slate-800 text-base leading-tight truncate group-hover:text-blue-900">
+                {jd.title}
+              </h3>
               {jd.company && (
-                <span className="text-xs bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full">{jd.company}</span>
+                <span className="text-xs bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full shrink-0">{jd.company}</span>
               )}
             </div>
-            <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 mb-3">
+            <div className="flex items-center gap-3 text-xs text-slate-500 mt-1">
+              <span className="flex items-center gap-1"><Star size={11} />{expLabel} exp</span>
+              <span>{jd.required_skills.length} required skill{jd.required_skills.length !== 1 ? 's' : ''}</span>
+              {jd.location && <span className="hidden md:flex items-center gap-1"><MapPin size={11} />{jd.location}</span>}
+            </div>
+          </div>
+        </button>
+        <div className="flex gap-2 shrink-0">
+          <button onClick={onMatch}
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-900 text-white
+                       rounded-lg text-xs font-semibold hover:bg-blue-950 transition-colors">
+            <Cpu size={13} /> Run Pipeline
+          </button>
+          <button onClick={onDelete} title="Delete JD" aria-label={`Delete ${jd.title}`}
+            className="p-1.5 text-red-500 hover:text-red-600 transition-colors self-center">
+            <Trash2 size={14} />
+          </button>
+        </div>
+      </div>
+
+      {/* Accordion body — the entire JD; slides open */}
+      <div
+        id={panelId}
+        className={`grid transition-[grid-template-rows] duration-200 ease-out
+                    ${open ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]'}`}
+      >
+        {/* invisible when closed (after the slide finishes) so collapsed
+            content is skipped by Tab and screen readers */}
+        <div className={`overflow-hidden transition-[visibility] duration-200 ${open ? 'visible' : 'invisible'}`}>
+          <div className="border-t border-slate-100 px-5 py-4 space-y-4 bg-slate-50 rounded-b-2xl">
+            <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500">
               {jd.location && <span className="flex items-center gap-1"><MapPin size={11} />{jd.location}</span>}
               {jd.employment_type && <span className="flex items-center gap-1"><Clock size={11} />{jd.employment_type}</span>}
               <span className="flex items-center gap-1"><Star size={11} />{expLabel} exp</span>
@@ -135,65 +178,50 @@ function JDCard({ jd, onDelete, onMatch }: {
               {jd.education_required && <span className="flex items-center gap-1"><GraduationCap size={11} />{jd.education_required}</span>}
             </div>
             {jd.jd_summary && (
-              <p className="text-sm text-slate-600 mb-3 italic">"{jd.jd_summary}"</p>
+              <p className="text-sm text-slate-600 italic">"{jd.jd_summary}"</p>
             )}
             {jd.required_skills.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 mb-2">
-                {jd.required_skills.map((s) => <Pill key={s} label={s} color="purple" />)}
+              <div>
+                <p className="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">Required Skills</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {jd.required_skills.map((s) => <Pill key={s} label={s} color="purple" />)}
+                </div>
               </div>
             )}
             {jd.nice_to_have_skills.length > 0 && (
-              <div className="flex flex-wrap gap-1.5">
-                {jd.nice_to_have_skills.map((s) => <Pill key={s} label={s} color="amber" />)}
+              <div>
+                <p className="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">Nice to Have</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {jd.nice_to_have_skills.map((s) => <Pill key={s} label={s} color="amber" />)}
+                </div>
               </div>
             )}
-          </div>
-          <div className="flex gap-2 shrink-0">
-            <button onClick={onMatch}
-              className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-900 text-white
-                         rounded-lg text-xs font-semibold hover:bg-blue-950 transition-colors">
-              <Cpu size={13} /> Run Pipeline
-            </button>
-            <button onClick={() => setExpanded((v) => !v)}
-              title={expanded ? 'Hide details' : 'Show details'}
-              className="p-1.5 text-slate-400 hover:text-slate-700 transition-colors self-center">
-              {expanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
-            </button>
-            <button onClick={onDelete}
-              className="p-1.5 text-red-500 hover:text-red-500 transition-colors self-center">
-              <Trash2 size={14} />
-            </button>
+            {jd.responsibilities.length > 0 && (
+              <div>
+                <p className="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">Key Responsibilities</p>
+                <ul className="space-y-1">
+                  {jd.responsibilities.map((r, i) => (
+                    <li key={i} className="flex items-start gap-2 text-sm text-slate-700">
+                      <span className="mt-1.5 w-1.5 h-1.5 rounded-full bg-cyan-400 shrink-0" />
+                      {r}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {jd.benefits.length > 0 && (
+              <div>
+                <p className="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">Benefits</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {jd.benefits.map((b) => <Pill key={b} label={b} color="green" />)}
+                </div>
+              </div>
+            )}
+            <ScoringWeightsEditor jd={jd} />
+            <p className="text-xs text-slate-400">Uploaded {new Date(jd.created_at).toLocaleString()}</p>
           </div>
         </div>
       </div>
-
-      {expanded && (
-        <div className="border-t border-slate-100 px-5 py-4 space-y-4 bg-slate-50 rounded-b-2xl">
-          {jd.responsibilities.length > 0 && (
-            <div>
-              <p className="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">Key Responsibilities</p>
-              <ul className="space-y-1">
-                {jd.responsibilities.map((r, i) => (
-                  <li key={i} className="flex items-start gap-2 text-sm text-slate-700">
-                    <span className="mt-1.5 w-1.5 h-1.5 rounded-full bg-cyan-400 shrink-0" />
-                    {r}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-          {jd.benefits.length > 0 && (
-            <div>
-              <p className="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">Benefits</p>
-              <div className="flex flex-wrap gap-1.5">
-                {jd.benefits.map((b) => <Pill key={b} label={b} color="green" />)}
-              </div>
-            </div>
-          )}
-          <ScoringWeightsEditor jd={jd} />
-          <p className="text-xs text-slate-400">Uploaded {new Date(jd.created_at).toLocaleString()}</p>
-        </div>
-      )}
     </div>
   )
 }
@@ -209,6 +237,8 @@ export default function JobsPage() {
   const [jdText, setJdText] = useState('')
   const [file, setFile] = useState<File | null>(null)
   const [showForm, setShowForm] = useState(false)
+  // Accordion: one JD open at a time (null = all collapsed)
+  const [openJdId, setOpenJdId] = useState<number | null>(null)
   const [dragOver, setDragOver] = useState(false)
   const [duplicateInfo, setDuplicateInfo] = useState<{ mode: UploadMode; duplicates: JDDuplicate[] } | null>(null)
 
@@ -278,18 +308,18 @@ export default function JobsPage() {
   return (
     <div className="space-y-6">
 
-      {/* Back */}
-      <BackButton to="/app/home" label="Back to Home" />
-
       {/* Header */}
       <div className="flex items-center justify-between">
-        <div>
-          <h2 className="text-2xl font-bold text-slate-800 flex items-center gap-2">
-            <FileText size={24} /> Job Descriptions
-          </h2>
-          <p className="text-slate-500 text-sm mt-1">
-            {jds.length} JD{jds.length !== 1 ? 's' : ''} · AI extracts skills, experience, responsibilities & more
-          </p>
+        <div className="flex items-center gap-3">
+          <BackButton to="/app/home" label="Back to Home" />
+          <div className="min-w-0">
+            <h2 className="text-2xl font-bold text-slate-800 flex items-center gap-2">
+              <FileText size={24} /> Job Descriptions
+            </h2>
+            <p className="text-slate-500 text-sm mt-1">
+              {jds.length} JD{jds.length !== 1 ? 's' : ''} · AI extracts skills, experience, responsibilities & more
+            </p>
+          </div>
         </div>
         <button onClick={() => setShowForm(!showForm)}
           className="flex items-center gap-2 px-4 py-2 bg-blue-900 text-white rounded-xl
@@ -394,6 +424,8 @@ export default function JobsPage() {
         <div className="space-y-4">
           {jds.map((jd) => (
             <JDCard key={jd.id} jd={jd}
+              open={openJdId === jd.id}
+              onToggle={() => setOpenJdId((id) => (id === jd.id ? null : jd.id))}
               onDelete={() => deleteMutation.mutate(jd.id)}
               onMatch={() => goToPipeline(jd.id)} />
           ))}
